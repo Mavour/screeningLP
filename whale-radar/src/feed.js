@@ -43,12 +43,17 @@ export function feedEvents(db, query = {}, now = Date.now()) {
   const watchedWallets = new Set(watch.wallet);
   const watchedTokens = new Set(watch.token);
   const markets = new Map(latestPools(db).map(pool => [pool.address, pool]));
+  const tokenAges = new Map(JSON.parse(getMeta(db, 'early_watch') ?? '[]').map(pool => [pool.mint, pool]));
   const early = new Map(earlyPools(db, now).map(pool => [pool.address, pool]));
   const enabled = getMeta(db, 'public_telegram_state') === 'enabled';
   const since = Number(getMeta(db, 'public_telegram_since')) || now;
   const events = rows.map(row => {
     const event = JSON.parse(row.detail);
     const market = markets.get(event.pool);
+    const tokenMint = event.alertMarket?.mint ?? market?.tokenMint;
+    const cachedAge = tokenAges.get(tokenMint);
+    const tokenCreatedAt = (market?.tokenX === tokenMint ? market?.tokenXCreatedAt : market?.tokenYCreatedAt) ??
+      (cachedAge?.tokenAgeHours != null ? cachedAge.observedAt - cachedAge.tokenAgeHours * 3600000 : null);
     const signal = early.get(event.pool);
     const assessment = smartLpStatus(db, event.wallet, now);
     const quality = assessment.status === 'verified' ? 'verified' :
@@ -94,7 +99,7 @@ export function feedEvents(db, query = {}, now = Date.now()) {
       market.binStep, market.tokenX === SOL) : null;
     const mints = new Set((event.transfers ?? []).map(transfer => transfer.mint));
     return { ...event, id: event.signature + ':' + event.position, poolAddress: event.pool,
-      at: new Date(event.timestamp).toISOString(), kind, quality, smartLpStatus: quality, favorite, confluence, watched, tier, security,
+      at: new Date(event.timestamp).toISOString(), kind, quality, smartLpStatus: quality, favorite, confluence, watched, tier, security, tokenCreatedAt,
       value, minimum, openingRangePct, strategy: event.label,
       depositSide: mints.size > 1 ? 'double' : mints.has(SOL) ? 'sol' : mints.size ? 'token' : null,
       status, reason, sentAt: row.sent_at, attempts: row.attempts ?? 0,

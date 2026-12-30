@@ -6,7 +6,8 @@ Jalankan dari checkout `screeningLP` yang digunakan kedua proses PM2. Pertahanka
 git status --short
 git pull --ff-only origin main
 npm ci --omit=dev
-npm --prefix whale-radar ci --omit=dev
+npm --prefix whale-radar ci --include=dev
+npm --prefix whale-radar run build:web
 pm2 restart lp-scanner whale-radar --update-env
 curl -fsS -u radar http://127.0.0.1:9011/web/public-status
 ```

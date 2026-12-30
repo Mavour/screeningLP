@@ -59,6 +59,7 @@ export function normalizePool(row) {
   return {
     address: row.address, name: row.name, tokenMint: token?.address, tokenX: x?.address, tokenY: y?.address,
     tokenXSymbol: x?.symbol, tokenYSymbol: y?.symbol,
+    tokenXCreatedAt: timestamp(x?.created_at), tokenYCreatedAt: timestamp(y?.created_at),
     marketCapXUsd: finite(x?.market_cap), marketCapYUsd: finite(y?.market_cap),
     decimalsX: finite(x?.decimals), decimalsY: finite(y?.decimals), tvl, fees1, fees24,
     volume5: finite(row.volume?.['5m']), volume1: finite(row.volume?.['1h']), volume24: finite(row.volume?.['24h']),

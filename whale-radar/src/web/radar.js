@@ -1,13 +1,21 @@
+const animations = import('/web/animations.js').catch(() => null);
+
+animations.then(module => module?.enter(document.querySelector('main')));
+
 document.addEventListener('click', async event => {
   const button = event.target.closest('[data-copy]');
   if (!button) return;
   try {
     await navigator.clipboard.writeText(button.dataset.copy);
-    button.textContent = 'Copied';
+    button.dataset.copied = 'true';
+    button.setAttribute('aria-label', 'Copied');
   } catch {
-    button.textContent = 'Copy failed';
+    button.setAttribute('aria-label', 'Copy failed');
   }
-  setTimeout(() => { button.textContent = 'Copy'; }, 1500);
+  setTimeout(() => {
+    delete button.dataset.copied;
+    button.setAttribute('aria-label', 'Copy wallet address');
+  }, 1500);
 });
 
 async function refreshBins(details, preload = false) {
@@ -38,7 +46,12 @@ async function refreshBins(details, preload = false) {
   }
 }
 
-document.addEventListener('toggle', event => refreshBins(event.target), true);
+document.addEventListener('toggle', event => {
+  refreshBins(event.target);
+  if (event.target.matches('.advanced-settings[open], .setting-details[open]')) {
+    animations.then(module => module?.enter(event.target.querySelector(':scope > summary + *')));
+  }
+}, true);
 
 function refreshSelectedRange(root) {
   const details = root.querySelector('details[data-refresh-range]');
@@ -49,7 +62,7 @@ refreshSelectedRange(document);
 
 const radarState = document.querySelector('[data-radar-state]');
 if (radarState) {
-  const stateLabel = { live: 'LIVE · SOLANA', syncing: 'SYNCING', degraded: 'PARTIAL DATA', offline: 'WORKER OFFLINE' };
+  const stateLabel = { live: 'Live', syncing: 'Syncing', degraded: 'Partial data', offline: 'Worker offline' };
   let refreshing = false;
 
   function updateStatus(status, updatedAt) {
@@ -63,8 +76,13 @@ if (radarState) {
 
   function isUsingPage(main) {
     return main.querySelector('details[open], :focus') ||
-      [...main.querySelectorAll('form input')].some(input => input.type === 'checkbox' ?
-        input.checked !== input.defaultChecked : input.value !== input.defaultValue);
+      [...main.querySelectorAll('form input,form select')].some(control => {
+        if (control instanceof HTMLSelectElement) {
+          return [...control.options].some(option => option.selected !== (option.defaultSelected ||
+            (!control.querySelector('[selected]') && option === control.options[0])));
+        }
+        return control.type === 'checkbox' ? control.checked !== control.defaultChecked : control.value !== control.defaultValue;
+      });
   }
 
   async function refreshRadar() {
@@ -94,19 +112,7 @@ if (radarState) {
       if (feed) {
         const incoming = next.querySelector('[data-live-feed]');
         if (!incoming || feed.contains(document.activeElement)) return;
-        const cards = [...feed.querySelectorAll('[data-event]')];
-        const anchor = cards.find(card => card.getBoundingClientRect().bottom > 0);
-        const top = anchor?.getBoundingClientRect().top;
-        const previous = new Map(cards.map(card => [card.dataset.event, card]));
-        if (incoming.innerHTML !== feed.innerHTML) {
-          for (const card of incoming.querySelectorAll('[data-event]')) {
-            const existing = previous.get(card.dataset.event);
-            if (existing?.outerHTML === card.outerHTML) card.replaceWith(existing);
-          }
-          feed.replaceChildren(...incoming.childNodes);
-          const kept = anchor && [...feed.querySelectorAll('[data-event]')].find(card => card.dataset.event === anchor.dataset.event);
-          if (window.scrollY > 0 && kept) window.scrollBy(0, kept.getBoundingClientRect().top - top);
-        }
+        patchFeed(feed, incoming);
         document.body.dataset.radarRevision = updated.body.dataset.radarRevision ?? health.revision;
         return;
       }
@@ -123,6 +129,48 @@ if (radarState) {
     }
   }
 
-  setInterval(refreshRadar, 20000);
+  setInterval(refreshRadar, 8000);
   document.addEventListener('visibilitychange', refreshRadar);
+}
+
+function patchFeed(feed, incoming) {
+  const oldRows = [...feed.querySelectorAll('[data-event]')];
+  const before = oldRows.find(row => row.getBoundingClientRect().bottom > 0);
+  const offset = before?.getBoundingClientRect().top;
+  const previous = new Map(oldRows.map(row => [row.dataset.event, row]));
+  const oldBody = feed.querySelector('tbody');
+  const newBody = incoming.querySelector('tbody');
+  if (oldBody && newBody) {
+    let cursor = oldBody.firstElementChild;
+    const kept = new Set();
+    for (const candidate of [...newBody.children]) {
+      const existing = previous.get(candidate.dataset.event);
+      const row = existing?.outerHTML === candidate.outerHTML ? existing : candidate;
+      if (row !== cursor) oldBody.insertBefore(row, cursor);
+      cursor = row.nextElementSibling;
+      kept.add(row);
+    }
+    for (const row of [...oldBody.children]) if (!kept.has(row)) row.remove();
+    for (const selector of ['.tape-count', '.feed-pagination']) {
+      const current = feed.querySelector(selector);
+      const next = incoming.querySelector(selector);
+      if (current && next && current.outerHTML !== next.outerHTML) current.replaceWith(next);
+    }
+  } else {
+    const tape = feed.querySelector('.tape');
+    const next = incoming.querySelector('.tape');
+    if (tape && next && tape.outerHTML !== next.outerHTML) tape.replaceWith(next);
+  }
+  const pulse = feed.querySelector('[data-pulse]');
+  const nextPulse = incoming.querySelector('[data-pulse]');
+  if (pulse?.outerHTML !== nextPulse?.outerHTML) {
+    const bars = new Map([...(pulse?.querySelectorAll('[data-bucket]') ?? [])]
+      .map(bar => [bar.dataset.bucket, Number(bar.dataset.level)]));
+    if (pulse && nextPulse) pulse.replaceWith(nextPulse);
+    else if (nextPulse) feed.prepend(nextPulse);
+    else pulse?.remove();
+    if (nextPulse) animations.then(module => module?.updateBars(nextPulse.querySelectorAll('[data-bucket]'), bars));
+  }
+  const anchor = before && [...feed.querySelectorAll('[data-event]')].find(row => row.dataset.event === before.dataset.event);
+  if (window.scrollY > 0 && anchor) window.scrollBy(0, anchor.getBoundingClientRect().top - offset);
 }

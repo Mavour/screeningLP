@@ -567,8 +567,9 @@ describe('dashboard and intelligence', () => {
     const response = await app.inject({ url: '/web/alerts', headers: { authorization: 'Basic ' + Buffer.from('mock:private').toString('base64') } });
     expect(response.statusCode).toBe(200);
     for (const tier of ['DEGEN', 'SEMI', 'SAVE']) expect(response.body).toContain('<option value="' + tier + '">');
-    expect(response.body).toContain('TOKEN <span class="badge">SEMI</span> $15M');
-    expect(response.body.match(/<article class="feed-card/g)).toHaveLength(2);
+    expect(response.body).toContain('>SEMI</span>');
+    expect(response.body).toContain('$15,000,000');
+    expect(response.body.match(/data-event=/g)).toHaveLength(2);
   });
 
   it('shows one empty state instead of opening tables when no deposits qualify', async () => {
@@ -867,11 +868,11 @@ describe('dashboard and intelligence', () => {
     const [degen, afterDegen] = pools.split('>DEGEN</h2>')[1].split('>SEMI</h2>');
     const [semi, afterSemi] = afterDegen.split('>SAVE</h2>');
     const [save, pending] = afterSemi.split('>Pending market cap</h2>');
-    expect(degen).toContain('>25</td><td>0.01%</td><td>0.01875%</td>');
+    expect(degen).toMatch(/>25<\/td><td[^>]*>0\.01%<\/td><td[^>]*>0\.01875%<\/td>/);
     expect(degen).not.toContain('dlmm/' + secondPool);
     expect(semi).toContain('No active whale pools in this category.');
     expect(save).toContain('No active whale pools in this category.');
-    expect(pending).toContain('>50</td><td>0.25%</td><td>0%</td>');
+    expect(pending).toMatch(/>50<\/td><td[^>]*>0\.25%<\/td><td[^>]*>0%<\/td>/);
 
     setMeta(ctx.db, 'public_range_market_caps', JSON.stringify({ at: Date.now(), byPool: {
       [secondPool]: { tier: 'SEMI', marketCapUsd: 15_000_000 },

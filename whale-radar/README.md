@@ -4,6 +4,8 @@ Private, read-only dashboard and Telegram alerts for tracked Meteora DLMM wallet
 
 ## Run the live public dashboard
 
+Build the animation asset after installing dependencies with `npm run build:web`. The dashboard renders shadcn/ui components on the server and serves Motion and Anime.js locally. The design pass follows Unslop by Damir Sokolovsky (CC BY 4.0).
+
 Set `WEB_USER` and a bcrypt hash in `WEB_PASSWORD` (see below), then run `npm run start:live`. This starts the dashboard and all public monitoring jobs together. The dashboard binds to loopback on port 9011 by default. It starts with an empty database and collects current data automatically. Set `RADAR_DB` to continue using an existing public database. `pm2 start ecosystem.config.cjs --only whale-radar` runs the same live service with process supervision.
 
 Discovery samples current position owners from distinct established active, new active, medium-volume, and lower-volume pools using Solana RPC. Meteora provides indexed USD deposits. Each sampled pool contributes up to one owner with the most position accounts plus four reproducibly sampled owners. If the position RPC yields no qualifying wallet, discovery falls back to confirmed openings from recent pools and labels that fallback.

@@ -9,7 +9,7 @@ import filters from '../../src/state/radarAlertFilters.store.js';
 import { normalizePool } from '../../src/services/meteora.service.js';
 import { config, SOL } from '../src/config.js';
 import { mockProviders, mockTransaction, mockPool, mockPosition, mockSignature, mockWallet } from '../src/clients/mock.js';
-import { openDb, getMeta, setMeta, savePublicOpening, touchWallet } from '../src/db.js';
+import { openDb, getMeta, setMeta, savePublicOpening, snapshot, touchWallet } from '../src/db.js';
 import { earlyAssessment, refreshEarlyWatch } from '../src/early-watch.js';
 import { feedEvents } from '../src/feed.js';
 import { publicTelegramDelivery } from '../src/notify/public-telegram.js';
@@ -144,7 +144,8 @@ it('filters and paginates authenticated History past 200 events', async () => {
     const path = '/web/alerts?wallet=' + mockWallet + '&pool=' + mockPool + '&mint=' + mockPosition + '&tier=DEGEN&page=10';
     expect((await app.inject({ url: path })).statusCode).toBe(401);
     const page = await app.inject({ url: path, headers });
-    expect(page.body).toContain('220 events · Page 10 of 10');
+    expect(page.body).toContain('220 events');
+    expect(page.body).toContain('Page 10 / 10');
     expect(page.body).toContain(signature(220));
     const empty = await app.inject({ url: path.replace('DEGEN', 'SAVE'), headers });
     expect(empty.body).toContain('0 events');
@@ -250,4 +251,67 @@ it('subscribes new and token-watch pools without requiring pool metrics, and sto
     configured.watch.token = [];
     expect(publicWatchAddresses(db)).toEqual([mockPool]);
   } finally { db.close(); }
+});
+
+it('uses the tape for openings only and renders exact on-chain SOL, indexed USD and token age', async () => {
+  const db = openDb(':memory:');
+  const now = Date.now();
+  setMeta(db, 'public_snapshot_at', now);
+  setMeta(db, 'sol_usd', 100);
+  touchWallet(db, mockWallet, now);
+  snapshot(db, { address: mockPool, name: 'TEST-SOL', tokenMint: mockPosition,
+    tokenX: mockPosition, tokenY: SOL, tokenXCreatedAt: now - 7200000 }, now);
+  savePublicOpening(db, { position: mockPosition, signature: mockSignature, timestamp: now,
+    wallet: mockWallet, pool: mockPool, kind: 'opened', openingDepositUsd: 500,
+    transfers: [{ mint: SOL, amount: '3000000000', decimals: 9 }],
+    alertMarket: { tier: 'DEGEN', mint: mockPosition, marketCapUsd: 5000000 } });
+  savePublicOpening(db, { position: mockPosition, signature: signature(89), timestamp: now,
+    wallet: mockWallet, pool: mockPool, kind: 'removed', removedUsd: 25 });
+  const app = createWeb({ db, settings: { ...config({ MOCK: '1' }), webPassword: await bcrypt.hash('private', 4) } });
+  const headers = { authorization: 'Basic ' + Buffer.from('mock:private').toString('base64') };
+  try {
+    const response = await app.inject({ url: '/web', headers });
+    expect(response.statusCode).toBe(200);
+    expect(response.body).toContain('data-slot="table"');
+    expect(response.body).toContain('TEST-SOL');
+    expect(response.body).toContain('On-chain SOL transfer">3 SOL');
+    expect(response.body).toContain('Indexed transaction value in USD">$500');
+    expect(response.body).toContain('Age at transaction">2h');
+    expect(response.body).toContain('$5,000,000');
+    expect(response.body).toContain('Opening activity');
+    expect(response.body).not.toContain(signature(89));
+    expect((await app.inject({ url: '/web/alerts', headers })).body).toContain(signature(89));
+  } finally {
+    await app.close();
+    db.close();
+  }
+});
+
+it('protects Favorites and keeps existing wallet history after removing a favorite', async () => {
+  const db = openDb(':memory:');
+  const now = Date.now();
+  setMeta(db, 'public_snapshot_at', now);
+  touchWallet(db, mockWallet, now);
+  db.prepare('UPDATE wallets SET is_favorite=1 WHERE address=?').run(mockWallet);
+  savePublicOpening(db, { position: mockPosition, signature: mockSignature, timestamp: now,
+    wallet: mockWallet, pool: mockPool, kind: 'opened', openingDepositUsd: 500 });
+  const app = createWeb({ db, settings: { ...config({ MOCK: '1' }), webPassword: await bcrypt.hash('private', 4) } });
+  const headers = { authorization: 'Basic ' + Buffer.from('mock:private').toString('base64') };
+  try {
+    expect((await app.inject({ url: '/web/favorites' })).statusCode).toBe(401);
+    const favorite = await app.inject({ url: '/web/favorites', headers });
+    expect(favorite.body).toContain('Wallet watchlist');
+    expect(favorite.body).toContain('Token watchlist');
+    const csrf = favorite.body.match(/name="csrf" value="([a-f0-9]+)"/)?.[1];
+    expect(csrf).toBeTruthy();
+    const result = await app.inject({ url: '/web/settings', method: 'POST', headers,
+      payload: { csrf, action: 'unfavorite', value: mockWallet, returnTo: 'favorites' } });
+    expect(result.statusCode).toBe(303);
+    expect(result.headers.location).toBe('/web/favorites');
+    expect((await app.inject({ url: '/web/favorites', headers })).body).toContain('No wallets followed');
+    expect((await app.inject({ url: '/web/alerts', headers })).body).toContain(mockSignature);
+  } finally {
+    await app.close();
+    db.close();
+  }
 });

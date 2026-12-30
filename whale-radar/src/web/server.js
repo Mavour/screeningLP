@@ -1,5 +1,5 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import Fastify from 'fastify';
 import helmet from '@fastify/helmet';
 import rateLimit from '@fastify/rate-limit';
@@ -7,6 +7,7 @@ import formbody from '@fastify/formbody';
 import bcrypt from 'bcryptjs';
 import radarAlertFilters from '../../../src/state/radarAlertFilters.store.js';
 import constants from '../../../src/lib/constants.js';
+import { badge, button, dataTable, icon, input } from './components.js';
 import { feedEvents } from '../feed.js';
 import { earlyPools } from '../early-watch.js';
 import { DAY, SOL } from '../config.js';
@@ -22,6 +23,7 @@ import { enqueue, webhookSignatures } from '../realtime/worker.js';
 
 const css = readFileSync(new URL('./radar.css', import.meta.url), 'utf8');
 const js = readFileSync(new URL('./radar.js', import.meta.url), 'utf8');
+const animations = new URL('../../dist/web/animations.js', import.meta.url);
 const escape = input => String(input ?? '').replace(/[&<>"']/g, char =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
 const num = (n, digits = 2) => Number.isFinite(n) ? n.toLocaleString('en-US', { maximumFractionDigits: digits }) : '–';
@@ -36,7 +38,9 @@ const displayUnit = value => value === 'USDC' || value === 'USD' ? 'USDC' : 'SOL
 const labels = ['SPOT', 'CURVE', 'BIDASK', 'MIXED'];
 const tabs = [['Overview', ''], ['Wallets', '/wallets'], ['Smart LP', '/leaderboard'],
   ['Pools', '/pools'], ['Trending', '/trending'], ['Alerts', '/alerts']];
-const symbols = ['◫', '◎', '★', '◈', '↗', '◷'];
+const mobileNavigation = { '': 'Live feed', '/early': 'Early', '/leaderboard': 'Wallets' };
+const navigationIcons = { '': 'feed', '/early': 'early', '/leaderboard': 'wallets', '/wallets': 'wallets',
+  '/favorites': 'favorites', '/pools': 'pools', '/trending': 'early', '/alerts': 'history', '/settings': 'settings', '/health': 'health' };
 const exportTables = ['wallets', 'positions', 'alerts', 'position_bins', 'wallet_strategy_profile', 'pool_snapshots',
   'pool_rank_observations', 'smart_lp_evaluations'];
 const metricSources = {
@@ -65,13 +69,9 @@ function equal(a, b) {
   return one.length === two.length && timingSafeEqual(one, two);
 }
 
-const table = (headings, rows, positionTable = false) =>
-  '<div class="scroll' + (positionTable ? ' position-table' : '') + '"><table><thead><tr>' +
-  headings.map(name => '<th scope="col"' + (metricSources[name] ? ' title="' + escape(metricSources[name]) + '"' : '') +
-    '>' + escape(name) + '</th>').join('') + '</tr></thead><tbody>' +
-  (rows.length ? rows.map(row => '<tr>' + row.map((value, index) =>
-    '<td' + (positionTable ? ' data-label="' + escape(headings[index]) + '"' : '') + '>' + value + '</td>').join('') + '</tr>').join('')
-    : '<tr><td colspan="' + headings.length + '">No records found.</td></tr>') + '</tbody></table></div>';
+const table = (headings, rows, positionTable = false) => dataTable(headings, rows, {
+  metrics: metricSources, labels: positionTable, className: positionTable ? 'position-table' : '',
+});
 
 const descriptions = {
   Overview: 'Meteora DLMM liquidity and wallet activity at a glance.',
@@ -79,14 +79,20 @@ const descriptions = {
   'Wallet profile': 'Position history, ranges, and liquidity strategy.',
   'Pools with tracked wallets': 'Open liquidity positions grouped by pool.',
   'Trending pools': 'Pools ranked by fees, volume momentum, liquidity, and wallet activity.',
-  Alerts: 'Position openings and liquidity additions recorded by Whale Radar.',
-  'Smart LP leaderboard': 'Radar ranking, source ranks, and results from the fixed follow-up window.',
+  'Live Whale Feed': 'New liquidity positions on Meteora DLMM',
+  'Early Watch': 'Recent pools and trading activity',
+  History: 'Opening, addition, removal and closing events',
+  Favorites: 'Follow wallets and token mints across DLMM pools',
+  Settings: 'Manage alerts and watchlists for Telegram and web',
+  Alerts: 'Position openings and liquidity additions recorded by Whale Radar',
+  'Smart Wallets': 'Wallet rankings and follow-up evidence from closed LP positions',
 };
 
 function main(req, title, contents) {
-  const unit = displayUnit(req.query.unit);
   const current = new URL(req.url, 'http://localhost');
   const path = current.pathname;
+  const tape = req.publicMode && ['/web', '/web/alerts'].includes(path);
+  const unit = tape && !req.query.unit ? 'USDC' : displayUnit(req.query.unit);
   const units = req.publicMode && ['/web', '/web/alerts', '/web/early', '/web/pools'].includes(path) ? ['SOL', 'USD'] : ['SOL', 'USDC'];
   const unitLinks = units.map(option => {
     current.searchParams.set('unit', option);
@@ -94,24 +100,26 @@ function main(req, title, contents) {
       (option === 'USDC' ? ' title="USDC equivalent at the latest available USDC/USD quote"' : '') + '>' + option + '</a>';
   }).join('');
   const health = req.publicHealth;
-  const mode = health ? ({ live: 'LIVE · SOLANA', syncing: 'SYNCING', degraded: 'PARTIAL DATA', offline: 'WORKER OFFLINE' })[health.status] :
+  const mode = health ? ({ live: 'Live', syncing: 'Syncing', degraded: 'Partial data', offline: 'Worker offline' })[health.status] :
     req.radarMock ? 'MOCK DATA' : 'RADAR';
   const dashboardTabs = req.publicMode ? [['Live Whale Feed', ''], ['Early Watch', '/early'], ['Smart Wallets', '/leaderboard'],
-    ['Pools', '/pools'], ['History', '/alerts'], ['Settings', '/settings'], ['Health', '/health']] : tabs;
-  return '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
-    '<title>' + escape(title) + ' · Whale Radar</title><link rel="stylesheet" href="/web/radar.css"><script defer src="/web/radar.js"></script></head>' +
+    ['Favorites', '/favorites'], ['History', '/alerts'], ['Pools', '/pools'], ['Settings', '/settings'], ['Health', '/health']] : tabs;
+  return '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">' +
+    '<title>' + escape(title) + ' · Smart Whale Radar</title><link rel="stylesheet" href="/web/radar.css"><script defer src="/web/radar.js"></script></head>' +
     '<body' + (health ? ' data-radar-revision="' + escape(health.revision) + '"' : '') +
-    '><aside class="rail"><a class="brand" href="/web"><span class="brand-mark" aria-hidden="true"><i></i></span>' +
-    '<span>Smart Whale LP Radar<small>METEORA DLMM</small></span></a><nav aria-label="Dashboard">' +
-    dashboardTabs.map(([label, route], i) => '<a href="/web' + route + '?unit=' + unit + '"' +
+    '><a class="skip-link" href="#content">Skip to content</a><aside class="rail"><a class="brand" href="/web">' +
+    '<span class="brand-mark">' + icon('feed') + '</span><span>Smart Whale<br> Radar</span></a><nav aria-label="Dashboard">' +
+    dashboardTabs.map(([label, route]) => '<a aria-label="' + label + '" href="/web' + route + '?unit=' + unit + '"' +
       (path === '/web' + route || (route === '/wallets' && path.startsWith('/web/wallets/')) ? ' aria-current="page"' : '') +
-      '><span aria-hidden="true" class="nav-symbol">' + (symbols[i] ?? '◎') + '</span>' + label + '</a>').join('') +
+      '><span class="nav-symbol">' + icon(navigationIcons[route]) + '</span><span class="nav-label">' + label +
+      '</span><span class="nav-short-label">' + (mobileNavigation[route] ?? label) + '</span></a>').join('') +
     '</nav><div class="rail-foot"><span class="network-dot"></span> Solana mainnet</div></aside>' +
     '<div class="workspace"><header class="topbar"><span class="scope"' +
     (health ? ' data-radar-state="' + health.status + '"' : '') + '><span class="network-dot"></span><span class="radar-state">' + mode +
     '</span>' + (health ? '<time title="Latest confirmed data update">' + when(health.latestDataAt) + '</time>' : '') + '</span>' +
-    '<nav class="unit-switch" aria-label="PnL currency">' + unitLinks + '</nav></header>' +
-    '<main><div class="page-heading"><h1>' + escape(title) + '</h1><p>' + escape(descriptions[title] || '') + '</p></div>' +
+    '<nav class="unit-switch" aria-label="' + (tape ? 'Display currency' : 'PnL currency') + '">' + unitLinks + '</nav></header>' +
+    '<main id="content"><div class="page-heading"><h1>' + escape(title) + '</h1>' +
+    (descriptions[title] ? '<p>' + escape(descriptions[title].replace(/\.$/, '')) + '</p>' : '') + '</div>' +
     contents + '</main></div></body></html>';
 }
 
@@ -120,7 +128,7 @@ function linkWallet(wallet, req, tab, opening) {
     '&amp;position=' + encodeURIComponent(opening.position) + '#opening-details' : '';
   return '<a class="mono" href="/web/wallets/' + encodeURIComponent(wallet) + '?unit=' +
     displayUnit(req.query.unit) + (tab ? '&amp;tab=' + tab : '') + target + '">' + escape(wallet.slice(0, 6) + '…' + wallet.slice(-5)) + '</a>' +
-    ' <button type="button" class="copy" data-copy="' + escape(wallet) + '" aria-label="Copy wallet address">Copy</button>';
+    ' <button type="button" class="copy" data-copy="' + escape(wallet) + '" aria-label="Copy wallet address">' + icon('copy') + '</button>';
 }
 const poolLink = (address, name) => '<a href="https://app.meteora.ag/dlmm/' + encodeURIComponent(address) +
   '" rel="noreferrer">' + escape(name || address.slice(0, 10)) + '</a>';
@@ -616,6 +624,8 @@ export function createWeb({ db, settings, tools }) {
   };
   app.get('/web/radar.css', (_, reply) => reply.type('text/css; charset=utf-8').send(css));
   app.get('/web/radar.js', (_, reply) => reply.type('application/javascript; charset=utf-8').send(js));
+  app.get('/web/animations.js', (_, reply) => existsSync(animations)
+    ? reply.type('application/javascript; charset=utf-8').send(readFileSync(animations, 'utf8')) : reply.code(404).send());
   app.get('/web', (req, reply) => {
     if (req.publicMode) return page(reply, req, 'Live Whale Feed', publicFeed(db, req));
     const midnight = Math.floor(Date.now() / DAY) * DAY;
@@ -655,11 +665,11 @@ export function createWeb({ db, settings, tools }) {
       (req.publicMode ? '' : '<a href="/web/export.csv?table=alerts">Alerts CSV</a>') + '</div>');
   });
   app.get('/web/early', (req, reply) => page(reply, req, 'Early Watch',
-    panel('Pool activity', '', table(['Pool', 'TVL', '5m pool volume', '1h pool volume', 'Momentum',
+    panel('Pool activity', '', table(['Pool', 'TVL', 'Volume 5m', 'Volume 1h', 'Momentum',
       'Pool / token age', 'Fee/TVL', 'Unique traders', 'Organic', 'Security', 'Updated'], earlyPools(db).map(pool => [
       poolLink(pool.address, pool.name), usd(pool.tvl), usd(pool.volume5), usd(pool.volume1), pct(pool.volumeChange),
-      num(pool.poolAgeHours) + 'h / ' + num(pool.tokenAgeHours) + 'h', pct(pool.feeTvlPct), num(pool.uniqueTraders),
-      num(pool.organicScore), raw(pool.security), when(pool.observedAt),
+      [pool.poolAgeHours, pool.tokenAgeHours].map(hours => hours == null ? '–' : num(hours, 1) + 'h').join(' / '), pct(pool.feeTvlPct), num(pool.uniqueTraders),
+      num(pool.organicScore), badge(pool.security, pool.security === 'VALID' ? 'verified' : pool.security === 'REJECT' ? 'negative' : 'outline'), when(pool.observedAt),
     ])))));
   app.get('/web/health', (req, reply) => {
     const health = publicHealth(db);
@@ -674,9 +684,10 @@ export function createWeb({ db, settings, tools }) {
       ['Telegram', raw(health.telegram.state), when(health.telegram.lastDeliveredAt)],
     ])));
   });
+  app.get('/web/favorites', (req, reply) => page(reply, req, 'Favorites', favoritesPage(db, req, token('settings'))));
   app.get('/web/settings', (req, reply) => page(reply, req, 'Settings', settingsForm(token('settings'))));
   app.post('/web/settings', (req, reply) => {
-    const { csrf, action, key, value } = req.body ?? {};
+    const { csrf, action, key, value, returnTo } = req.body ?? {};
     if (typeof csrf !== 'string' || !equal(csrf, token('settings'))) return reply.code(403).send('Invalid CSRF token');
     try {
       if (action === 'minimum') radarAlertFilters.setMinimum(key, value);
@@ -688,14 +699,14 @@ export function createWeb({ db, settings, tools }) {
       else if (action === 'established-toggle') radarAlertFilters.toggleEstablished();
       else if (action === 'established') radarAlertFilters.setEstablished(key, value);
       else if (action === 'reset') radarAlertFilters.reset(key);
-      else if (action === 'favorite' && isAddress(value)) {
+      else if (['favorite', 'unfavorite'].includes(action) && isAddress(value)) {
         db.transaction(() => {
-          touchWallet(db, value, Date.now());
-          db.prepare('UPDATE wallets SET is_favorite=1 WHERE address=? AND is_blacklisted=0').run(value);
+          if (action === 'favorite') touchWallet(db, value, Date.now());
+          db.prepare('UPDATE wallets SET is_favorite=? WHERE address=? AND is_blacklisted=0').run(Number(action === 'favorite'), value);
           resetSmartLpFavorite(db, value);
         }).immediate();
       } else throw new Error('Invalid settings action');
-      return reply.code(303).header('location', '/web/settings').send();
+      return reply.code(303).header('location', returnTo === 'favorites' ? '/web/favorites' : '/web/settings').send();
     } catch (error) {
       reply.code(400);
       return page(reply, req, 'Settings', '<p role="alert">' + escape(error.message) + '</p>' + settingsForm(token('settings')));
@@ -710,7 +721,7 @@ export function createWeb({ db, settings, tools }) {
     if (!req.publicMode) return reply.code(404).send();
     return publicHealth(db);
   });
-  app.get('/web/leaderboard', (req, reply) => page(reply, req, 'Smart LP leaderboard', smartLeaderboard(db, req)));
+  app.get('/web/leaderboard', (req, reply) => page(reply, req, 'Smart Wallets', smartLeaderboard(db, req)));
   app.get('/web/positions/:id/bins', { config: { rateLimit: { max: 20, timeWindow: '1 minute' } } }, async (req, reply) => {
     const id = req.params.id;
     if (!tools || !isAddress(id)) return reply.code(404).send();
@@ -888,86 +899,192 @@ export function createWebhook({ db, settings }) {
   return app;
 }
 
-function eventAmount(db, unit, value) {
+function feedPulse(db) {
+  const newest = db.prepare(`SELECT happened_at FROM public_activity_events
+    JOIN wallets w ON w.address=json_extract(detail,'$.wallet') AND w.is_blacklisted=0
+    WHERE coalesce(json_extract(detail,'$.kind'),'opened')='opened' ORDER BY happened_at DESC LIMIT 1`).pluck().get();
+  if (!newest) return '';
+  const interval = 5 * 60000;
+  const now = Date.now();
+  const reference = now - newest > 3600000 ? newest : now;
+  const end = (Math.floor(reference / interval) + 1) * interval;
+  const start = end - 12 * interval;
+  const rows = db.prepare(`SELECT CAST(happened_at / ? AS INTEGER) AS bucket,count(*) AS total
+    FROM public_activity_events JOIN wallets w ON w.address=json_extract(detail,'$.wallet') AND w.is_blacklisted=0
+    WHERE happened_at>=? AND happened_at<?
+      AND coalesce(json_extract(detail,'$.kind'),'opened')='opened'
+    GROUP BY bucket`).all(interval, start, end);
+  const counts = new Map(rows.map(row => [row.bucket, row.total]));
+  const maximum = Math.max(1, ...counts.values());
+  const total = rows.reduce((sum, row) => sum + row.total, 0);
+  const bars = Array.from({ length: 12 }, (_, i) => {
+    const time = start + i * interval;
+    const count = counts.get(time / interval) ?? 0;
+    const level = count ? count / maximum : .035;
+    return '<span title="' + escape(when(time) + ' · ' + count + ' openings') + '"><i data-bucket="' + time +
+      '" data-level="' + level + '" style="--level:' + level + '"' + (i === 11 ? ' class="latest"' : '') + '></i></span>';
+  }).join('');
+  return '<aside class="pulse" data-pulse><div><span class="eyebrow">Opening activity</span><strong class="figure">' + num(total, 0) +
+    '</strong><small>60 min to ' + when(end) + '</small></div><div class="pulse-chart" aria-hidden="true">' + bars + '</div></aside>';
+}
+
+function depositCell(db, req, event) {
+  const withdrawalsOnly = event.kind === 'removed';
+  const transfers = (withdrawalsOnly ? event.withdrawalTransfers : event.transfers) ?? [];
+  const native = transfers.length === 1 && transfers[0].mint === SOL && transfers[0].decimals === 9
+    ? Number(transfers[0].amount) / 1e9 : null;
   const quote = Number(getMeta(db, 'sol_usd'));
-  return unit === 'SOL' && quote > 0 && Number.isFinite(value) ? num(value / quote) + ' SOL est. · ' + usd(value) : usd(value);
+  const estimate = native == null && Number.isFinite(event.value) && quote > 0 ? event.value / quote : null;
+  const sol = Number.isFinite(native ?? estimate) ? (native == null ? '≈ ' : '') + num(native ?? estimate, 4) + ' SOL' : '–';
+  const dollars = usd(event.value);
+  const exact = native != null ? 'On-chain SOL transfer' : estimate != null ? 'USD equivalent at the latest SOL/USD quote' : 'SOL equivalent unavailable';
+  const showSol = req.query.unit === 'SOL' || event.value == null && Number.isFinite(native);
+  return '<strong class="figure" title="' + escape(showSol ? exact : 'Indexed transaction value in USD') + '">' +
+    (showSol ? sol : dollars) + '</strong><small class="cell-secondary figure" title="' +
+    escape(showSol ? 'Indexed transaction value in USD' : exact) + '">' + (showSol ? dollars : sol) + '</small>';
 }
 
 function publicFeed(db, req) {
-  const { events, count, page, size } = feedEvents(db, { ...req.query, openings: req.url.split('?')[0] === '/web' });
-  const unit = displayUnit(req.query.unit);
-  const path = new URL(req.url, 'http://localhost').pathname;
-  const filterKeys = ['wallet', 'mint', 'pool'];
-  const form = '<form class="filters"><input type="hidden" name="unit" value="' + unit + '">' +
-    filterKeys.map(key => '<label>' + key + '<input name="' + key + '" value="' + escape(req.query[key]) + '"></label>').join('') +
-    '<label>Tier<select name="tier">' + ['', 'DEGEN', 'SEMI', 'SAVE', 'UNKNOWN'].map(tier =>
-      '<option value="' + tier + '"' + (tier === req.query.tier ? ' selected' : '') + '>' + (tier || 'All') + '</option>').join('') +
-    '</select></label><button>Apply</button></form>';
-  const paging = new URL(req.url, 'http://localhost').searchParams;
-  const link = (number, label) => {
+  const current = new URL(req.url, 'http://localhost');
+  const openOnly = current.pathname === '/web';
+  const { events, count, page, size } = feedEvents(db, { ...req.query, openings: openOnly });
+  const form = '<form class="filters tape-filters" data-feed-filters>' +
+    (req.query.unit ? input({ type: 'hidden', name: 'unit', defaultValue: req.query.unit }) : '') +
+    [['wallet', 'Wallet'], ['mint', 'Token mint'], ['pool', 'Pool']].map(([key, name]) =>
+      '<label>' + name + input({ name: key, defaultValue: typeof req.query[key] === 'string' ? req.query[key] : '',
+        placeholder: 'Solana address', autoComplete: 'off', spellCheck: false }) + '</label>').join('') +
+    '<label>Tier<select data-slot="select" name="tier">' + ['', 'DEGEN', 'SEMI', 'SAVE', 'UNKNOWN'].map(tier =>
+      '<option value="' + tier + '"' + (tier === req.query.tier ? ' selected' : '') + '>' + (tier || 'All tiers') + '</option>').join('') +
+    '</select></label><div class="filter-actions">' + button('Apply filters') +
+    (['wallet', 'mint', 'pool', 'tier'].some(key => req.query[key]) ? '<a href="' + escape(current.pathname +
+      (req.query.unit ? '?unit=' + encodeURIComponent(req.query.unit) : '')) + '">Clear</a>' : '') + '</div></form>';
+  const paging = current.searchParams;
+  function link(number, label) {
     paging.set('page', number);
-    return '<a href="' + escape(path + '?' + paging) + '">' + label + '</a>';
-  };
-  const pageNav = '<nav class="tabs" aria-label="Feed pages">' +
-    (page > 1 ? link(page - 1, 'Previous') : '') +
-    '<span>' + count + ' events · Page ' + page + ' of ' + Math.max(1, Math.ceil(count / size)) + '</span>' +
-    (page * size < count ? link(page + 1, 'Next') : '') + '</nav>';
+    return '<a data-slot="button" data-variant="outline" href="' + escape(current.pathname + '?' + paging) + '">' + label + '</a>';
+  }
+  const pages = Math.max(1, Math.ceil(count / size));
+  const pageNav = '<nav class="feed-pagination" aria-label="Feed pages"><span class="figure">Page ' + page + ' / ' + pages + '</span><div>' +
+    (page > 1 ? link(page - 1, 'Previous') : '') + (page < pages ? link(page + 1, 'Next') : '') + '</div></nav>';
   const actions = { opened: 'Opened', added: 'Added', removed: 'Removed', closed: 'Closed' };
-  const ordered = [...events].sort((a, b) => Number(b.confluence) - Number(a.confluence) || b.timestamp - a.timestamp);
-  const cards = ordered.map(event => {
-    const market = event.alertMarket;
-    const coin = market ? raw(market.symbol || market.mint) + ' <span class="badge">' + raw(market.tier) + '</span>' +
-      (market.marketCapUsd == null ? '' : ' ' + compactUsd(market.marketCapUsd)) : 'Unknown tier';
-    return '<article class="feed-card panel" data-event="' + escape(event.id) + '"><header><strong>' +
-      raw(event.pool.pair) + '</strong><time>' + when(event.timestamp) + '</time></header><div>' + coin + '</div>' +
-      '<div class="feed-badges"><span class="badge">' + actions[event.kind] + (event.closed && event.kind !== 'closed' ? ' + Closed' : '') +
-      '</span><span class="badge">' + raw(event.quality) + '</span>' + (event.favorite ? '<span class="badge">Favorite</span>' : '') +
-      (event.confluence ? '<span class="badge gain">Confluence</span>' : '') +
-      (event.watched ? '<span class="badge">Watchlist</span>' : '') + '</div>' +
-      '<div><strong>' + eventAmount(db, unit, event.value) + '</strong>' +
-      (event.removedUsd != null && event.value !== event.removedUsd ? ' · Removed ' +
-        eventAmount(db, unit, event.removedUsd) : '') +
-      ' · ' + raw(event.label) + '</div><small>TVL ' + usd(event.pool.tvlUsd) + ' · Vol 24h ' + usd(event.pool.volume24hUsd) +
-      ' · Fee/TVL ' + pct(event.pool.feeTvlPct) + (event.pool.holders == null ? '' : ' · Holders ' + num(event.pool.holders)) +
-      (event.pool.createdAt ? ' · Pool age ' + age(event.pool.createdAt) : '') + ' · Security ' + raw(event.security) + '</small><div><span class="badge">' + raw(event.status) + '</span> ' + raw(event.reason) +
-      '</div><footer>' + linkWallet(event.wallet, req, null, event) + ' · <a href="' + escape(event.transactionUrl) +
-      '" rel="noreferrer">Transaction ↗</a></footer></article>';
-  }).join('');
-  return form + '<section data-live-feed>' + pageNav + (events.length ? '<div class="feed-grid">' + cards + '</div>' :
-    '<p class="panel openings-empty">No verified activity matches these filters.</p>') + pageNav + '</section>';
+  const quality = { observed: 'Observed', candidate: 'Candidate', verified: 'Verified' };
+  const deliveries = { skipped: 'Skipped', pending: 'Pending', sent: 'Sent' };
+  const timestamp = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit',
+    timeZone: 'Asia/Makassar' });
+  const date = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Asia/Makassar' });
+  const rows = [...events].sort((a, b) => Number(b.confluence) - Number(a.confluence) || b.timestamp - a.timestamp).map(event => {
+    const cap = event.alertMarket?.marketCapUsd;
+    const ageAtEntry = event.tokenCreatedAt > 0 && event.timestamp >= event.tokenCreatedAt ? event.timestamp - event.tokenCreatedAt : null;
+    const coinAge = ageAtEntry == null ? '–' : ageAtEntry < 3600000 ? Math.floor(ageAtEntry / 60000) + 'm' :
+      ageAtEntry < DAY ? num(ageAtEntry / 3600000, 1) + 'h' : num(ageAtEntry / DAY, 1) + 'd';
+    const action = openOnly ? '' : actions[event.kind] + (event.closed && event.kind !== 'closed' ? ' + closed' : '');
+    return { id: event.id, cells: [
+      '<strong class="pair">' + poolLink(event.poolAddress, event.pool.pair) + '</strong><div class="pair-meta">' +
+        badge(event.tier === 'UNKNOWN' ? 'Unknown' : event.tier, 'outline') +
+        '<small class="cell-secondary">' + raw([action, event.label].filter(Boolean).join(' · ')) + '</small></div>',
+      depositCell(db, req, event),
+      linkWallet(event.wallet, req, null, event) +
+        (event.watched || event.favorite ? '<small class="cell-secondary">' + (event.favorite ? 'Favorite' : 'Watchlist') + '</small>' : ''),
+      '<span class="figure" title="' + escape(event.alertMarket?.marketCapSource ?? '') + '">' +
+        (cap == null ? '–' : usd(cap)) + '</span>',
+      '<span class="figure" title="Age at transaction">' + coinAge + '</span>',
+      badge(quality[event.quality], event.quality === 'verified' ? 'verified' : 'secondary') +
+        (event.confluence ? '<small class="confluence-label">Confluence</small>' : ''),
+      '<time class="figure" datetime="' + escape(event.at) + '">' + timestamp.format(event.timestamp) +
+        '<small class="cell-secondary">' + date.format(event.timestamp) + ' · WITA</small></time>',
+      '<div class="delivery-cell">' + badge(deliveries[event.status], event.status) +
+        '<a class="icon-action" href="' + escape(event.transactionUrl) + '" rel="noreferrer" aria-label="View transaction on Solscan">' +
+          icon('external') + '</a></div><small class="cell-secondary delivery-reason" title="' + escape(event.reason) + '">' +
+        raw(event.reason) + '</small>',
+    ] };
+  });
+  const headings = ['Pair', openOnly ? 'Deposit' : 'Amount', 'Wallet', 'Market cap', 'Coin age', 'Quality', 'Time', 'Telegram'];
+  return form + '<section data-live-feed>' + (openOnly ? feedPulse(db) : '') +
+    '<section class="panel tape"><div class="panel-heading"><h2>' + (openOnly ? 'Openings' : 'Position history') +
+      '</h2><span class="figure tape-count">' + num(count, 0) + ' events</span></div>' +
+    (rows.length ? dataTable(headings, rows, { className: 'tape-table', labels: true, title: 'Whale activity' }) :
+      '<p class="openings-empty">No verified activity matches these filters.</p>') + pageNav + '</section></section>';
+}
+
+function settingsAction(csrf, action, key, fields, back = 'settings') {
+  return '<form class="setting-form" method="post" action="/web/settings">' +
+    input({ type: 'hidden', name: 'csrf', defaultValue: csrf }) +
+    input({ type: 'hidden', name: 'action', defaultValue: action }) +
+    input({ type: 'hidden', name: 'key', defaultValue: key }) +
+    input({ type: 'hidden', name: 'returnTo', defaultValue: back }) + fields + '</form>';
+}
+
+function favoritesPage(db, req, csrf) {
+  const { watch } = radarAlertFilters.loadConfig();
+  const legacy = db.prepare('SELECT address,note FROM wallets WHERE is_favorite=1 AND is_blacklisted=0 ORDER BY address').all();
+  function add(kind, label) {
+    return settingsAction(csrf, 'watch-add', kind, '<label>' + label +
+      input({ name: 'value', placeholder: 'Solana address', maxLength: 44, required: true }) + '</label>' + button('Add'), 'favorites');
+  }
+  function remove(action, kind, address) {
+    return settingsAction(csrf, action, kind, input({ type: 'hidden', name: 'value', defaultValue: address }) +
+      button('Remove', {}, 'outline'), 'favorites');
+  }
+  const wallets = [...new Set([...legacy.map(row => row.address), ...watch.wallet])];
+  return '<div class="settings-layout"><div>' + panel('Wallet watchlist', '', '<div class="setting-group">' + add('wallet', 'Wallet address') +
+    (wallets.length ? table(['Wallet', 'Followed via', 'Actions'], wallets.map(address => {
+      const previous = legacy.find(row => row.address === address);
+      return [previous ? linkWallet(address, req) : '<a class="mono" href="/web?wallet=' + encodeURIComponent(address) +
+        '">' + escape(address.slice(0, 6) + '…' + address.slice(-5)) + '</a>',
+      watch.wallet.includes(address) && previous ? 'Watchlist and favorite' : previous ? 'Favorite' : 'Watchlist',
+      (watch.wallet.includes(address) ? remove('watch-remove', 'wallet', address) : '') +
+        (previous ? remove('unfavorite', 'wallet', address) : '')];
+    })) : '<p class="openings-empty">No wallets followed.</p>') + '</div>') + '</div><div>' +
+    panel('Token watchlist', '', '<div class="setting-group">' + add('token', 'Token mint') +
+    (watch.token.length ? table(['Token mint', 'Actions'], watch.token.map(address => [
+      '<a class="mono" href="/web?mint=' + encodeURIComponent(address) + '">' + escape(address.slice(0, 6) + '…' + address.slice(-5)) + '</a>',
+      remove('watch-remove', 'token', address),
+    ])) : '<p class="openings-empty">No tokens followed.</p>') + '</div>') + '</div></div>';
 }
 
 function settingsForm(csrf) {
   const { filters, early, wallet, established, establishedEnabled, alert, watch } = radarAlertFilters.loadConfig();
-  const form = (action, key, content, button) => '<form class="filters" method="post"><input type="hidden" name="csrf" value="' +
-    csrf + '"><input type="hidden" name="action" value="' + escape(action) + '"><input type="hidden" name="key" value="' +
-    escape(key) + '">' + content + '<button>' + button + '</button></form>';
-  const number = (label, value) => '<label>' + escape(label) + '<input type="number" name="value" min="0" step="any" required value="' +
-    escape(value) + '"></label>';
-  const select = (label, value, choices) => '<label>' + escape(label) + '<select name="value">' +
+  const form = (action, key, fields, name, variant) => settingsAction(csrf, action, key, fields + button(name, {}, variant));
+  const number = (label, value, ariaLabel = label) => '<label>' + escape(label) +
+    input({ type: 'number', name: 'value', min: 0, step: 'any', required: true, defaultValue: value, 'aria-label': ariaLabel }) + '</label>';
+  const select = (label, value, choices) => '<label>' + escape(label) + '<select data-slot="select" name="value">' +
     choices.map(choice => '<option' + (String(choice) === String(value) ? ' selected' : '') + '>' + escape(choice) + '</option>').join('') +
     '</select></label>';
-  return panel('Telegram deposit minimums', '', radarAlertFilters.TIERS.map(tier =>
-    form('minimum', tier, number(tier + ' USD per transaction', filters[tier].minDepositUsd), 'Save') +
-    form('toggle', tier, '', filters[tier].enabled ? 'Disable ' + tier : 'Enable ' + tier) +
-    form('reset', tier, '', 'Reset ' + tier)).join('')) +
-    panel('Alert settings', '', form('alert', 'enabled', '', alert.enabled ? 'Pause alerts' : 'Resume alerts') +
-      form('alert', 'requireSecurity', '', alert.requireSecurity ? 'Disable security gate' : 'Require security checks') +
-      form('alert', 'includeUpdates', '', alert.includeUpdates ? 'Opening alerts only' : 'Also alert on updates')) +
-    panel('Wallet and token watchlists', '', Object.entries(watch).map(([kind, addresses]) =>
-      form('watch-add', kind, '<label>' + kind + '<input name="value" maxlength="44" required></label>', 'Add') +
-      addresses.map(address => form('watch-remove', kind, '<input type="hidden" name="value" value="' + escape(address) +
-        '"><code>' + escape(address) + '</code>', 'Remove')).join('')).join('')) +
-    '<details class="panel"><summary>Legacy favorites</summary>' + form('favorite', '', '<label>Wallet<input name="value" maxlength="44" required></label>', 'Add favorite') + '</details>' +
-    panel('Whale quality', '', form('alert', 'minQuality', select('Minimum quality', alert.minQuality, radarAlertFilters.qualities), 'Save') +
-      Object.entries(wallet).map(([key, value]) => form('wallet', key, number(key, value), 'Save')).join('') +
-      form('reset', 'wallet', '', 'Reset Smart Wallets')) +
-    '<details class="panel"><summary>Advanced · Established Scanner and Early Watch</summary>' +
-    form('established-toggle', '', '', establishedEnabled ? 'Turn Established Scanner off' : 'Turn Established Scanner on') +
-    panel('Early Watch filters', '', Object.entries(early).map(([key, value]) => form('early', key, number(key, value), 'Save')).join('') +
-      form('reset', 'early', '', 'Reset Early Watch')) +
-    Object.entries(constants.MENU).map(([group, options]) => panel('Established · ' + group, '',
-      Object.entries(options).map(([key, meta]) => form('established', key, meta.type === 'number'
-        ? number(meta.label, established[key]) : select(meta.label, established[key], meta.options ?? [true, false]), 'Save')).join('') +
-      form('reset', group, '', 'Reset ' + group))).join('') + '</details>';
+  const toggle = (action, key, title, enabled) => '<div class="setting-row"><span>' + title + '</span>' +
+    form(action, key, '', enabled ? 'On' : 'Off', enabled ? 'active' : 'outline') + '</div>';
+  const tierRows = radarAlertFilters.TIERS.map(tier => {
+    const rule = filters[tier];
+    return '<div class="setting-row"><strong>' + tier + '</strong>' +
+      form('minimum', tier, number('USD', rule.minDepositUsd, tier + ' minimum deposit in USD'), 'Save', 'outline') +
+      settingsAction(csrf, 'toggle', tier, button(rule.enabled ? 'On' : 'Off',
+        { 'aria-label': (rule.enabled ? 'Disable ' : 'Enable ') + tier }, rule.enabled ? 'active' : 'outline')) + '</div>';
+  }).join('');
+  return '<div class="settings-layout"><div>' + panel('Minimum deposit', '', '<div class="setting-group"><p>USD per position in one transaction</p>' +
+    tierRows + '</div>') + panel('Watchlist', '<a href="/web/favorites">Manage favorites</a>', '<div class="setting-group watch-summary">' +
+    num(watch.wallet.length, 0) + ' wallets · ' + num(watch.token.length, 0) + ' tokens</div>') + '</div><div>' +
+    panel('Alert delivery', '', '<div class="setting-group">' +
+      toggle('alert', 'enabled', 'Telegram notifications', alert.enabled) +
+      toggle('alert', 'requireSecurity', 'Require token security checks', alert.requireSecurity) +
+      toggle('alert', 'includeUpdates', 'Also send additions, removals and closes', alert.includeUpdates) + '</div>') +
+    panel('Whale quality', '', '<div class="setting-group">' +
+      form('alert', 'minQuality', select('Minimum signal quality', alert.minQuality, radarAlertFilters.qualities), 'Save') +
+      '<details class="setting-details"><summary>Verification thresholds</summary>' +
+      Object.entries(wallet).map(([key, value]) => form('wallet', key, number(readableSetting(key), value), 'Save', 'outline')).join('') +
+      form('reset', 'wallet', '', 'Reset thresholds', 'outline') + '</details></div>') + '</div></div>' +
+    '<details class="panel advanced-settings"><summary>Advanced</summary><div class="advanced-grid">' +
+    panel('Established Scanner', '', '<div class="setting-group">' + toggle('established-toggle', '', 'Run Established Scanner', establishedEnabled) +
+      Object.entries(constants.MENU).map(([group, options]) => '<details class="setting-details"><summary>' + escape(group) + '</summary>' +
+        Object.entries(options).map(([key, meta]) => form('established', key, meta.type === 'number'
+          ? number(meta.label, established[key]) : select(meta.label, established[key], meta.options ?? [true, false]), 'Save', 'outline')).join('') +
+        form('reset', group, '', 'Reset ' + group, 'outline') + '</details>').join('') + '</div>') +
+    panel('Early Watch filters', '', '<div class="setting-group">' +
+      Object.entries(early).map(([key, value]) => form('early', key, number(readableSetting(key), value), 'Save', 'outline')).join('') +
+      form('reset', 'early', '', 'Reset Early Watch', 'outline') + '</div>') +
+    panel('Reset deposit tiers', '', '<div class="setting-group">' + radarAlertFilters.TIERS.map(tier =>
+      form('reset', tier, '', 'Reset ' + tier, 'outline')).join('') + '</div>') + '</div></details>';
+}
+
+function readableSetting(key) {
+  const label = key.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/\bPct\b/g, '%').replace(/\bUsd\b/g, 'USD');
+  return label[0].toUpperCase() + label.slice(1);
 }
