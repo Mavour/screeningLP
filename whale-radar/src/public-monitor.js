@@ -7,7 +7,7 @@ import { discoverPublicSmartLp, hasPendingSmartLpFavorites, publicHistoryProvide
 import { summarize, verification } from './discovery/leaderboard.js';
 import { evaluateCohort } from './discovery/smart-lp.js';
 import { assertPublicDatabase, publicDatabasePath, publicStreamProviders, refreshPublicMarket, refreshPublicSnapshot } from './public-snapshot.js';
-import { pollPublicPools, processPublicInbox, publicLiquidityLogs, publicWatchAddresses, refreshPublicWallets } from './realtime/public-worker.js';
+import { pollPublicPools, processPublicInbox, publicLiquidityLogs, publicWatchAddresses, refreshPublicWallets, refreshRecentPools } from './realtime/public-worker.js';
 import { watchActivity } from './realtime/watch.js';
 import { publicTelegramDelivery } from './notify/public-telegram.js';
 import { createProviders } from './clients/providers.js';
@@ -81,6 +81,10 @@ async function start() {
   heartbeat();
   schedule('stream subscriptions', 12000, async () => {
     heartbeat();
+    await watcher.sync();
+  });
+  schedule('recent DLMM subscriptions', 120000, async () => {
+    await refreshRecentPools(ctx);
     await watcher.sync();
   });
   schedule('Early Watch', 120000, () => refreshEarlyWatch(ctx), 0);

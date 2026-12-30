@@ -109,6 +109,20 @@ export function publicStreamProviders(signal) {
       return tx;
     },
     account: address => read('getAccountInfo', [address, { encoding: 'base64', commitment: 'confirmed' }]),
+    async recentTokenPools(mint) {
+      const pages = await Promise.all(['token_x', 'token_y'].map(side => readIndex('/pools', {
+        page_size: 12, sort_by: 'pool_created_at:desc', filter_by: side + '=' + mint,
+      })));
+      return pages.flatMap(page => {
+        if (!Array.isArray(page.data)) throw new Error('Invalid Meteora token pools');
+        return page.data.filter(row => row.token_x?.address === mint || row.token_y?.address === mint);
+      });
+    },
+    async recentPools() {
+      const data = await readIndex('/pools', { page_size: 12, sort_by: 'pool_created_at:desc' });
+      if (!Array.isArray(data.data)) throw new Error('Invalid Meteora recent pools');
+      return data.data;
+    },
     async marketPools() {
       const data = await readIndex('/pools', { page_size: 24, sort_by: 'volume_24h:desc',
         filter_by: 'is_blacklisted=false && tvl>=10000' });

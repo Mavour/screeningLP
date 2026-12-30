@@ -61,7 +61,7 @@ async function handleStart(msg) {
   await renderMenu(msg.chat.id);
 }
 
-function mainKeyboard() {
+function advancedKeyboard() {
   const paused = lastScan.load().paused;
   return [
     [
@@ -81,10 +81,27 @@ function mainKeyboard() {
       { text: "⏱ Age", callback_data: "cat:Age" },
       { text: "📡 Discovery", callback_data: "cat:Discovery" },
     ],
-    [{ text: "★ KOL avoid / green", callback_data: "kol" }, { text: "🐋 Whale Radar", callback_data: "radar-web" }],
-    [{ text: "🔔 Filter alert Whale Radar", callback_data: "radar-filters" }],
-    [{ text: "↺ Reset default", callback_data: "reset" }],
+    [{ text: "KOL watchlist", callback_data: "kol" }, { text: "Early Watch", callback_data: "radar-early" }],
+    [{ text: "Reset Established", callback_data: "reset" }],
+    ...backMenu(),
   ];
+}
+
+function mainKeyboard() {
+  return [
+    [{ text: "🐋 Live Whale Feed", callback_data: "radar-web" }],
+    [{ text: "Deposit minimum", callback_data: "radar-filters" }, { text: "Kualitas whale", callback_data: "radar-wallet" }],
+    [{ text: "Watchlist", callback_data: "radar-watch" }, { text: "Pengaturan alert", callback_data: "radar-alerts" }],
+    [{ text: "Advanced", callback_data: "advanced" }],
+  ];
+}
+
+function renderAdvanced(chatId, messageId) {
+  const active = radarAlertFilters.loadConfig().establishedEnabled;
+  return telegram.show(chatId, "<b>Advanced · Established Scanner</b>", [
+    [{ text: active ? "Matikan Established" : "Nyalakan Established", callback_data: "established-toggle" }],
+    ...advancedKeyboard(),
+  ], messageId);
 }
 
 function backMenu() {
@@ -116,17 +133,9 @@ async function renderRadarWeb(chatId, messageId) {
 
 async function renderMenu(chatId, messageId) {
   pendingInput.delete(chatId);
-  const status = lastScan.load();
-  const rec = status.recommended?.length || 0;
+  const { alert } = radarAlertFilters.loadConfig();
   await telegram.show(
-    chatId,
-    [
-      "<b>Menu</b>",
-      status.paused ? "Scan: <b>PAUSED</b>" : "Scan: running tiap 5 menit",
-      status.at ? `Last scan: ${status.at} · ${rec} pool lolos` : "Belum ada scan.",
-      "",
-      "Tap tombol di bawah.",
-    ].join("\n"),
+    chatId, "<b>Whale Radar</b>\nAlert pembukaan LP: " + (alert.enabled ? "ON" : "OFF"),
     mainKeyboard(),
     messageId
   );
@@ -139,20 +148,45 @@ function renderRadarFilters(chatId, messageId, filters = radarAlertFilters.load(
     "DEGEN · Market cap &lt; US$10 juta",
     "SEMI · Market cap US$10–50 juta",
     "SAVE · Market cap &gt; US$50 juta atau aset mayor",
-  ].join("\n"), [radarAlertFilters.TIERS.filter(tier => tier !== "FAVORITE").map(tier => ({
+  ].join("\n"), [radarAlertFilters.TIERS.filter(tier => tier !== "FAVORITE" && tier !== "UNKNOWN").map(tier => ({
     text: `${tier} ${filters[tier].enabled ? "ON" : "OFF"}`, callback_data: `radar-filter:${tier}`,
-  })), [{ text: "Favorit " + (filters.FAVORITE?.enabled ? "ON" : "OFF"), callback_data: "radar-filter:FAVORITE" }],
+  })), ["FAVORITE", "UNKNOWN"].map(tier => ({ text: tier + (filters[tier]?.enabled ? " ON" : " OFF"), callback_data: "radar-filter:" + tier })),
   ...radarAlertFilters.TIERS.map(tier => [
     { text: tier + " min $" + (filters[tier]?.minDepositUsd ?? 2000), callback_data: "radar-min:" + tier },
     { text: "Reset", callback_data: "radar-reset:" + tier },
-  ]), [{ text: "Early Watch", callback_data: "radar-early" }, { text: "Smart Wallets", callback_data: "radar-wallet" }], ...backMenu()], messageId);
+  ]), ...backMenu()], messageId);
+}
+
+function renderRadarAlerts(chatId, messageId) {
+  const { alert } = radarAlertFilters.loadConfig();
+  return telegram.show(chatId, "<b>Pengaturan alert</b>", [
+    [{ text: "Alert " + (alert.enabled ? "ON" : "OFF"), callback_data: "radar-alert:enabled" }],
+    [{ text: "Security wajib " + (alert.requireSecurity ? "ON" : "OFF"), callback_data: "radar-alert:requireSecurity" }],
+    [{ text: "Alert add/remove/close " + (alert.includeUpdates ? "ON" : "OFF"), callback_data: "radar-alert:includeUpdates" }],
+    ...backMenu(),
+  ], messageId);
+}
+
+function renderRadarWatch(chatId, messageId) {
+  const { watch } = radarAlertFilters.loadConfig();
+  const describe = kind => watch[kind].length ? watch[kind].slice(0, 15).join("\n") : "Kosong";
+  return telegram.show(chatId, "<b>Wallet</b>\n" + describe("wallet") + "\n\n<b>Token</b>\n" + describe("token"), [
+    ...["wallet", "token"].map(kind => [
+      { text: "Tambah " + kind, callback_data: "radar-watch:add:" + kind },
+      { text: "Hapus " + kind, callback_data: "radar-watch:remove:" + kind },
+    ]),
+    ...backMenu(),
+  ], messageId);
 }
 
 function renderRadarParameters(chatId, messageId, group) {
   const title = group === "early" ? "Early Watch" : "Smart Wallets";
-  const parameters = radarAlertFilters.loadConfig()[group];
+  const config = radarAlertFilters.loadConfig();
+  const parameters = config[group];
   return telegram.show(chatId, "<b>" + title + "</b>", [
     ...Object.entries(parameters).map(([key, value]) => [{ text: key + " · " + value, callback_data: "radar-" + group + ":" + key }]),
+    ...(group === "wallet" ? [radarAlertFilters.qualities.map(quality => ({ text: (config.alert.minQuality === quality ? "✓ " : "") + quality,
+      callback_data: "radar-quality:" + quality }))] : []),
     [{ text: "Reset " + title, callback_data: "radar-reset:" + group }],
     ...backMenu(),
   ], messageId);
@@ -164,7 +198,7 @@ async function renderStatus(chatId, messageId) {
   const kol = kolWallets.load();
   const lines = [
     "<b>Status</b>",
-    `Scan: ${status.paused ? "PAUSED" : "running"}`,
+    `Established Scanner: ${!radarAlertFilters.loadConfig().establishedEnabled ? "OFF" : status.paused ? "PAUSED" : "ON"}`,
     `Last scan: ${status.at || "n/a"}`,
     `Heartbeat: ${status.heartbeat || "n/a"}`,
     `Scanned: ${status.scanned || 0} · pass ${status.recommended?.length || 0} · reject ${status.rejected || 0}`,
@@ -279,6 +313,26 @@ async function handleCallback(query) {
 
   try {
     if (data === "menu") return renderMenu(chatId, messageId);
+    if (data === "advanced") return renderAdvanced(chatId, messageId);
+    if (data === "established-toggle") {
+      radarAlertFilters.toggleEstablished();
+      return renderAdvanced(chatId, messageId);
+    }
+    if (data === "radar-alerts") return renderRadarAlerts(chatId, messageId);
+    if (data === "radar-watch") return renderRadarWatch(chatId, messageId);
+    if (data.startsWith("radar-alert:")) {
+      radarAlertFilters.setAlert(data.split(":")[1]);
+      return renderRadarAlerts(chatId, messageId);
+    }
+    if (data.startsWith("radar-quality:")) {
+      radarAlertFilters.setAlert("minQuality", data.split(":")[1]);
+      return renderRadarParameters(chatId, messageId, "wallet");
+    }
+    if (data.startsWith("radar-watch:")) {
+      const [, action, kind] = data.split(":");
+      pendingInput.set(chatId, { type: "radar-watch", kind, add: action === "add" });
+      return telegram.show(chatId, "Kirim alamat Solana.", backMenu(), messageId);
+    }
     if (data === "status") return renderStatus(chatId, messageId);
     if (data === "radar-web") return renderRadarWeb(chatId, messageId);
     if (data === "radar-filters") return await renderRadarFilters(chatId, messageId);
@@ -453,6 +507,10 @@ async function handlePlain(msg) {
       return;
     }
 
+    if (pending.type === "radar-watch") {
+      radarAlertFilters.setWatch(pending.kind, msg.text, pending.add);
+      return await renderRadarWatch(chatId);
+    }
     if (pending.type === "radar-min") {
       radarAlertFilters.setMinimum(pending.key, msg.text);
       return await renderRadarFilters(chatId);

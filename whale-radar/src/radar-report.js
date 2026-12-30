@@ -38,7 +38,7 @@ export function publicHealth(db, now = Date.now()) {
   const revision = [scanAt, marketAt, walletsAt, getMeta(db, 'public_last_verified_at'), getMeta(db, 'leaderboard_at'), smart, followup, earlyAt, settings.loadConfig().revision, metaNumber(db, 'public_telegram_revision')].join('|');
   const latestDataAt = Math.max(scanAt ?? 0, marketAt ?? 0, walletsAt ?? 0, metaNumber(db, 'public_last_verified_at') ?? 0) || null;
   const status = !running ? 'offline' : !scanAt && scanState !== 'failed' ? 'syncing' :
-    websocket !== 'connected' || earlyState !== 'complete' || earlyStale || queue.unresolved > 0 || slowInbox || discoveryStale || marketStale || walletsStale || scanState !== 'complete' || marketState !== 'complete' || walletsState !== 'complete' ||
+    websocket !== 'connected' || queue.unresolved > 0 || slowInbox || discoveryStale || marketStale || walletsStale || scanState !== 'complete' || marketState !== 'complete' || walletsState !== 'complete' ||
     ['partial', 'failed'].includes(marketState) || ['partial', 'failed'].includes(walletsState) ? 'degraded' : 'live';
   return {
     running, websocket, status, revision, latestDataAt, marketAt, walletsAt, marketState, walletsState,

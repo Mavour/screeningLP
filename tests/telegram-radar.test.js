@@ -60,3 +60,27 @@ test("/menu exposes independently adjustable Whale Radar alert categories", asyn
   await callback("radar-filter:SAVE");
   assert.deepEqual(show.mock.calls[3].arguments[2][0].map(button => button.text), ["DEGEN OFF", "SEMI ON", "SAVE OFF"]);
 });
+
+test("Established config migrates to OFF without changing legacy thresholds", t => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const original = fs.readFileSync;
+  const fixture = { version: 1, revision: 8, established: { minTvlUsd: 12345 },
+    filters: { DEGEN: { enabled: true, enabledAt: 42, minDepositUsd: 500 } } };
+  const modulePath = require.resolve("../src/state/radarAlertFilters.store");
+  const cached = require.cache[modulePath];
+  t.mock.method(fs, "readFileSync", (file, ...args) =>
+    typeof file === "string" && path.basename(file) === "smart-whale-config.json" ? JSON.stringify(fixture) : original(file, ...args));
+  delete require.cache[modulePath];
+  try {
+    const config = require(modulePath).loadConfig();
+    assert.equal(config.version, 2);
+    assert.equal(config.establishedEnabled, false);
+    assert.deepEqual(config.established, fixture.established);
+    assert.deepEqual(config.filters.DEGEN, fixture.filters.DEGEN);
+    assert.equal(config.alert.requireSecurity, false);
+    assert.equal(config.alert.includeUpdates, false);
+  } finally {
+    require.cache[modulePath] = cached;
+  }
+});

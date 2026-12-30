@@ -1,6 +1,6 @@
 import { normalizePool } from '../clients/providers.js';
 import { parallel } from '../clients/http.js';
-import { earlyPools } from '../early-watch.js';
+import settings from '../../../src/state/radarAlertFilters.store.js';
 import { smartLpStatus } from '../discovery/smart-lp.js';
 import { catchUp } from './catch-up.js';
 import { getMeta, latestPools, refreshProfile, savePublicOpening, savePublicPosition, setMeta, snapshot, touchWallet } from '../db.js';
@@ -10,18 +10,38 @@ import { accountOwner, closureEvents, isAddress, parsePositions, PROGRAM } from 
 
 export function publicWatchPools(db) {
   const selected = JSON.parse(getMeta(db, 'public_watch_pools') ?? '[]').filter(isAddress);
-  const early = earlyPools(db).filter(pool => pool.fresh && pool.security !== 'REJECT' && isAddress(pool.address))
-    .slice(0, 12).map(pool => pool.address);
-  if (selected.length || early.length) return [...new Set([...selected, ...early])];
+  const recent = JSON.parse(getMeta(db, 'public_recent_pools') ?? '[]').filter(isAddress);
+  const byToken = JSON.parse(getMeta(db, 'public_token_watch_pools') ?? '{}');
+  const tokenPools = settings.loadConfig().watch.token.flatMap(mint => byToken[mint] ?? []).filter(isAddress);
+  if (selected.length || recent.length || tokenPools.length) return [...new Set([...recent, ...tokenPools, ...selected])];
   return latestPools(db).filter(pool => !pool.blacklisted && isAddress(pool.address))
     .sort((a, b) => (b.volume24 ?? 0) - (a.volume24 ?? 0)).slice(0, 12).map(pool => pool.address);
+}
+
+export async function refreshRecentPools({ db, providers, signal }) {
+  const rows = await providers.recentPools();
+  signal?.throwIfAborted();
+  setMeta(db, 'public_recent_pools', JSON.stringify(rows.map(row => row.address).filter(isAddress)));
+  const tokens = settings.loadConfig().watch.token;
+  if (!tokens.length) return;
+  const prior = JSON.parse(getMeta(db, 'public_token_watch_pools') ?? '{}');
+  const results = await parallel(tokens, 2, mint => providers.recentTokenPools(mint));
+  signal?.throwIfAborted();
+  const byToken = Object.fromEntries(tokens.map((mint, i) => [
+    mint, results[i].value?.map(row => row.address).filter(isAddress) ?? prior[mint] ?? [],
+  ]));
+  setMeta(db, 'public_token_watch_pools', JSON.stringify(byToken));
 }
 
 export function publicWatchAddresses(db) {
   const wallets = db.prepare(`SELECT w.address,w.is_favorite FROM wallets w WHERE w.is_blacklisted=0 AND
     (w.is_favorite=1 OR EXISTS (SELECT 1 FROM smart_lp_evaluations e WHERE e.wallet=w.address AND e.status='verified'))
     ORDER BY w.address`).all();
-  return [...new Set([...publicWatchPools(db), ...wallets.filter(row => row.is_favorite ||
+  const watch = settings.loadConfig().watch;
+  const observed = db.prepare('SELECT DISTINCT wallet FROM whale_deposits').pluck().all();
+  const blocked = new Set(db.prepare('SELECT address FROM wallets WHERE is_blacklisted=1').pluck().all());
+  return [...new Set([...publicWatchPools(db), ...watch.token, ...watch.wallet.filter(address => !blocked.has(address)),
+    ...observed.filter(isAddress), ...wallets.filter(row => row.is_favorite ||
     smartLpStatus(db, row.address).status === 'verified').map(row => row.address).filter(isAddress)])];
 }
 
@@ -119,9 +139,11 @@ async function processSignature(ctx, signature, pools) {
     if (!groups.has(key)) groups.set(key, { wallet, pool, liquidity: [], closures: [] });
     return groups.get(key);
   };
-  const tracked = new Set(publicWatchAddresses(db).filter(address => !pools.has(address)));
+  const tracked = new Set(publicWatchAddresses(db));
+  const tokens = new Set(settings.loadConfig().watch.token);
   const sources = new Set(db.prepare('SELECT address FROM public_inbox_sources WHERE signature=?').pluck().all(signature));
-  const watched = (pool, wallet) => pools.has(pool) || tracked.has(wallet) || sources.has(pool) || sources.has(wallet);
+  const watched = (pool, wallet, mints = []) => pools.has(pool) || tracked.has(wallet) || sources.has(pool) ||
+    sources.has(wallet) || mints.some(mint => tokens.has(mint) || sources.has(mint));
   const parsed = parsePositions(tx, true);
   const closures = closureEvents(tx);
   for (const event of parsed) {
@@ -129,8 +151,8 @@ async function processSignature(ctx, signature, pools) {
     const prior = stored.get(event.position);
     const owner = event.owner || (prior?.pool === event.pool ? prior.wallet : null) ||
       closures.find(close => close.position === event.position)?.owner || accountOwner((await providers.account(event.position))?.value);
-    if (!owner && watched(event.pool, event.sender)) throw new Error('Position owner evidence pending');
-    if (isAddress(owner) && watched(event.pool, owner)) addGroup(owner, event.pool).liquidity.push(event);
+    if (!owner && watched(event.pool, event.sender, event.mints)) throw new Error('Position owner evidence pending');
+    if (isAddress(owner) && watched(event.pool, owner, event.mints)) addGroup(owner, event.pool).liquidity.push(event);
   }
   for (const close of closures) {
     const prior = stored.get(close.position);
@@ -144,7 +166,7 @@ async function processSignature(ctx, signature, pools) {
       if (candidates.size === 1) [pool] = candidates;
       if (!pool) throw new Error('Closed position pool evidence pending');
     }
-    if (isAddress(pool) && isAddress(owner) && watched(pool, owner)) {
+    if (isAddress(pool) && isAddress(owner) && watched(pool, owner, related?.mints)) {
       addGroup(owner, pool).closures.push(close.position);
     }
   }
@@ -158,7 +180,7 @@ async function processSignature(ctx, signature, pools) {
       const indexed = removing ? await providers.positionRemoves(event.position) : await providers.positionAdds(event.position);
       const usd = openingDepositUsd(indexed, signature, event.position, group.pool, group.wallet, removing ? 'remove' : 'add');
       if (usd == null) throw new Error('Meteora has not indexed the transaction amount');
-      const detail = serializePublicOpening(event, group.wallet, signature, at);
+      const detail = { ...serializePublicOpening(event, group.wallet, signature, at), mints: event.mints };
       const row = events.get(event.position);
       if (row && removing) {
         row.removedUsd = usd;

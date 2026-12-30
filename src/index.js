@@ -8,6 +8,7 @@ const { runScan } = require("./scanner");
 const seenPools = require("./state/seenPools.store");
 const lastScan = require("./state/lastScan.store");
 const rpc = require("./lib/rpc");
+const radarConfig = require("./state/radarAlertFilters.store");
 const userConfig = require("./state/userConfig.store");
 const runtime = require("./status-runtime");
 const { readOptions, buildSnapshot, startStatusApi } = require("./status-api");
@@ -21,7 +22,7 @@ async function startDashboardApi() {
     runtime.heartbeat();
     const server = await startStatusApi(options, () => buildSnapshot({
       scan: lastScan.load(),
-      config: userConfig.load(),
+      config: { ...userConfig.load(), establishedEnabled: radarConfig.loadConfig().establishedEnabled },
       runtime: runtime.get(),
       dayTimeZone: options.dayTimeZone,
       scanStaleAfterSec: options.scanStaleAfterSec,
@@ -45,7 +46,7 @@ async function startDashboardApi() {
 
 let cycling = false;
 async function cycle() {
-  if (cycling) return;
+  if (cycling || !radarConfig.loadConfig().establishedEnabled) return;
   cycling = true;
   try {
     const result = await runScan({ alert: true });

@@ -683,6 +683,9 @@ export function createWeb({ db, settings, tools }) {
       else if (action === 'toggle' && radarAlertFilters.TIERS.includes(key)) radarAlertFilters.toggle(key);
       else if (action === 'early') radarAlertFilters.setEarly(key, value);
       else if (action === 'wallet') radarAlertFilters.setWallet(key, value);
+      else if (action === 'alert') radarAlertFilters.setAlert(key, value);
+      else if (action === 'watch-add' || action === 'watch-remove') radarAlertFilters.setWatch(key, value, action === 'watch-add');
+      else if (action === 'established-toggle') radarAlertFilters.toggleEstablished();
       else if (action === 'established') radarAlertFilters.setEstablished(key, value);
       else if (action === 'reset') radarAlertFilters.reset(key);
       else if (action === 'favorite' && isAddress(value)) {
@@ -891,7 +894,7 @@ function eventAmount(db, unit, value) {
 }
 
 function publicFeed(db, req) {
-  const { events, count, page, size } = feedEvents(db, req.query);
+  const { events, count, page, size } = feedEvents(db, { ...req.query, openings: req.url.split('?')[0] === '/web' });
   const unit = displayUnit(req.query.unit);
   const path = new URL(req.url, 'http://localhost').pathname;
   const filterKeys = ['wallet', 'mint', 'pool'];
@@ -919,11 +922,14 @@ function publicFeed(db, req) {
       raw(event.pool.pair) + '</strong><time>' + when(event.timestamp) + '</time></header><div>' + coin + '</div>' +
       '<div class="feed-badges"><span class="badge">' + actions[event.kind] + (event.closed && event.kind !== 'closed' ? ' + Closed' : '') +
       '</span><span class="badge">' + raw(event.quality) + '</span>' + (event.favorite ? '<span class="badge">Favorite</span>' : '') +
-      (event.confluence ? '<span class="badge gain">Confluence</span>' : '') + '</div>' +
+      (event.confluence ? '<span class="badge gain">Confluence</span>' : '') +
+      (event.watched ? '<span class="badge">Watchlist</span>' : '') + '</div>' +
       '<div><strong>' + eventAmount(db, unit, event.value) + '</strong>' +
       (event.removedUsd != null && event.value !== event.removedUsd ? ' · Removed ' +
         eventAmount(db, unit, event.removedUsd) : '') +
-      ' · ' + raw(event.label) + '</div><div><span class="badge">' + raw(event.status) + '</span> ' + raw(event.reason) +
+      ' · ' + raw(event.label) + '</div><small>TVL ' + usd(event.pool.tvlUsd) + ' · Vol 24h ' + usd(event.pool.volume24hUsd) +
+      ' · Fee/TVL ' + pct(event.pool.feeTvlPct) + (event.pool.holders == null ? '' : ' · Holders ' + num(event.pool.holders)) +
+      (event.pool.createdAt ? ' · Pool age ' + age(event.pool.createdAt) : '') + ' · Security ' + raw(event.security) + '</small><div><span class="badge">' + raw(event.status) + '</span> ' + raw(event.reason) +
       '</div><footer>' + linkWallet(event.wallet, req, null, event) + ' · <a href="' + escape(event.transactionUrl) +
       '" rel="noreferrer">Transaction ↗</a></footer></article>';
   }).join('');
@@ -932,7 +938,7 @@ function publicFeed(db, req) {
 }
 
 function settingsForm(csrf) {
-  const { filters, early, wallet, established } = radarAlertFilters.loadConfig();
+  const { filters, early, wallet, established, establishedEnabled, alert, watch } = radarAlertFilters.loadConfig();
   const form = (action, key, content, button) => '<form class="filters" method="post"><input type="hidden" name="csrf" value="' +
     csrf + '"><input type="hidden" name="action" value="' + escape(action) + '"><input type="hidden" name="key" value="' +
     escape(key) + '">' + content + '<button>' + button + '</button></form>';
@@ -945,13 +951,23 @@ function settingsForm(csrf) {
     form('minimum', tier, number(tier + ' USD per transaction', filters[tier].minDepositUsd), 'Save') +
     form('toggle', tier, '', filters[tier].enabled ? 'Disable ' + tier : 'Enable ' + tier) +
     form('reset', tier, '', 'Reset ' + tier)).join('')) +
-    panel('Favorites', '', form('favorite', '', '<label>Wallet<input name="value" maxlength="44" required></label>', 'Add favorite')) +
-    panel('Early Watch', '', Object.entries(early).map(([key, value]) => form('early', key, number(key, value), 'Save')).join('') +
-      form('reset', 'early', '', 'Reset Early Watch')) +
-    panel('Smart Wallets', '', Object.entries(wallet).map(([key, value]) => form('wallet', key, number(key, value), 'Save')).join('') +
+    panel('Alert settings', '', form('alert', 'enabled', '', alert.enabled ? 'Pause alerts' : 'Resume alerts') +
+      form('alert', 'requireSecurity', '', alert.requireSecurity ? 'Disable security gate' : 'Require security checks') +
+      form('alert', 'includeUpdates', '', alert.includeUpdates ? 'Opening alerts only' : 'Also alert on updates')) +
+    panel('Wallet and token watchlists', '', Object.entries(watch).map(([kind, addresses]) =>
+      form('watch-add', kind, '<label>' + kind + '<input name="value" maxlength="44" required></label>', 'Add') +
+      addresses.map(address => form('watch-remove', kind, '<input type="hidden" name="value" value="' + escape(address) +
+        '"><code>' + escape(address) + '</code>', 'Remove')).join('')).join('')) +
+    '<details class="panel"><summary>Legacy favorites</summary>' + form('favorite', '', '<label>Wallet<input name="value" maxlength="44" required></label>', 'Add favorite') + '</details>' +
+    panel('Whale quality', '', form('alert', 'minQuality', select('Minimum quality', alert.minQuality, radarAlertFilters.qualities), 'Save') +
+      Object.entries(wallet).map(([key, value]) => form('wallet', key, number(key, value), 'Save')).join('') +
       form('reset', 'wallet', '', 'Reset Smart Wallets')) +
+    '<details class="panel"><summary>Advanced · Established Scanner and Early Watch</summary>' +
+    form('established-toggle', '', '', establishedEnabled ? 'Turn Established Scanner off' : 'Turn Established Scanner on') +
+    panel('Early Watch filters', '', Object.entries(early).map(([key, value]) => form('early', key, number(key, value), 'Save')).join('') +
+      form('reset', 'early', '', 'Reset Early Watch')) +
     Object.entries(constants.MENU).map(([group, options]) => panel('Established · ' + group, '',
       Object.entries(options).map(([key, meta]) => form('established', key, meta.type === 'number'
         ? number(meta.label, established[key]) : select(meta.label, established[key], meta.options ?? [true, false]), 'Save')).join('') +
-      form('reset', group, '', 'Reset ' + group))).join('');
+      form('reset', group, '', 'Reset ' + group))).join('') + '</details>';
 }

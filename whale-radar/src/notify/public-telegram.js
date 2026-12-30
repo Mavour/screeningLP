@@ -4,7 +4,6 @@ import { SOL, PUBLIC_OPENING_MIN_USD, config } from '../config.js';
 import { http } from '../clients/http.js';
 import { getMeta, openDb, setMeta } from '../db.js';
 import { publicDatabasePath } from '../public-snapshot.js';
-import { radarReport } from '../radar-report.js';
 import { poolFacts } from './telegram.js';
 import { stableMints } from '../opening-market.js';
 
@@ -30,10 +29,12 @@ export function publicTelegramMessage(event, report, dashboardUrl = '') {
   const kind = event.kind ?? 'opened';
   const title = { opened: 'Posisi baru', added: 'Tambah likuiditas', removed: 'Tarik likuiditas', closed: 'Tutup posisi' }[kind];
   const text = [
-    '🐋 Whale Radar · ' + title + (alertMarket ? ' · ' + alertMarket.tier : ''), clean(pool.pair) + ' · ' + (event.quality ?? 'Observed whale'), '',
+    '🐋 Whale Radar · ' + title + (event.tier || alertMarket?.tier ? ' · ' + (event.tier ?? alertMarket.tier) : ''), clean(pool.pair) + ' · ' + (event.quality ?? 'Observed whale'), '',
     ...(alertMarket ? ['Koin LP  ' + clean(alertMarket.symbol || alertMarket.mint) +
       (alertMarket.isMajor ? ' · Aset mayor' : '')] : []),
+    ...(event.watched ? ['Watchlist  Ya'] : []),
     'Market cap  ' + usd(alertMarket?.marketCapUsd),
+    ...(event.security ? ['Security  ' + event.security] : []),
     ...(kind === 'opened' || kind === 'added' ? [
       (kind === 'opened' ? 'Deposit pembukaan  ' : 'Deposit tambahan  ') + usd(event.openingDepositUsd),
       'Minimum  ' + usd(event.minimum ?? PUBLIC_OPENING_MIN_USD) + ' per posisi dalam satu transaksi',
@@ -123,9 +124,9 @@ export function publicTelegramDelivery(db, logger, env = process.env, signal) {
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   const db = openDb(publicDatabasePath());
   try {
-    const report = radarReport(db);
-    if (!report.openings.length) throw new Error('No verified public opening available for preview');
-    console.log(publicTelegramMessage(report.openings[0], report).text);
+    const event = feedEvents(db, { openings: true }).events[0];
+    if (!event) throw new Error('No verified public opening available for preview');
+    console.log(publicTelegramMessage(event, { source: 'Solana RPC + Meteora DLMM Data API' }).text);
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;

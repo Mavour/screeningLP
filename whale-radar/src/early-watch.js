@@ -7,11 +7,14 @@ import { getMeta, setMeta } from './db.js';
 export function earlyAssessment(row, options, now = Date.now()) {
   const poolAge = row.poolAgeHours == null ? null : row.poolAgeHours + (now - row.observedAt) / 3600000;
   const tokenAge = row.tokenAgeHours == null ? null : row.tokenAgeHours + (now - row.observedAt) / 3600000;
-  const baseline = row.tvl != null && row.tvl >= options.minTvlUsd &&
-    ((row.volume5 != null && row.volume5 >= options.minVolume5mUsd) ||
-     (row.volume1 != null && row.volume1 >= options.minVolume1hUsd));
-  const early = baseline && poolAge != null && poolAge <= options.maxPoolAgeHours &&
-    tokenAge != null && tokenAge <= options.maxTokenAgeHours;
+  const volume = (options.minVolume5mUsd <= 0 && options.minVolume1hUsd <= 0) ||
+    (options.minVolume5mUsd > 0 && row.volume5 >= options.minVolume5mUsd) ||
+    (options.minVolume1hUsd > 0 && row.volume1 >= options.minVolume1hUsd);
+  const baseline = (options.minTvlUsd <= 0 || row.tvl >= options.minTvlUsd) &&
+    (options.minHolders <= 0 || row.holders >= options.minHolders) &&
+    (options.minFeeTvlPct <= 0 || row.feeTvlPct >= options.minFeeTvlPct) && volume;
+  const early = baseline && (options.maxPoolAgeHours <= 0 || poolAge != null && poolAge <= options.maxPoolAgeHours) &&
+    (options.maxTokenAgeHours <= 0 || tokenAge != null && tokenAge <= options.maxTokenAgeHours);
   const momentum = row.volumeChange != null && row.volumeChange > options.minVolumeChangePct;
   const organic = row.organicScore != null && row.organicScore >= options.minOrganicScore &&
     row.uniqueTraders != null && row.uniqueTraders >= options.minUniqueTraders;
@@ -34,7 +37,8 @@ export function earlyPools(db, now = Date.now()) {
 export async function refreshEarlyWatch({ db, signal }, now = Date.now(), discover = fetchDiscoveryPage) {
   const options = filters.loadConfig().early;
   const pools = new Map();
-  const windows = [['5m', options.minVolume5mUsd], ['1h', options.minVolume1hUsd]];
+  const configured = [['5m', options.minVolume5mUsd], ['1h', options.minVolume1hUsd]];
+  const windows = configured.some(([, minimum]) => minimum > 0) ? configured.filter(([, minimum]) => minimum > 0) : [['1h', 0]];
   const results = await Promise.allSettled(windows.map(async ([timeframe, minimum]) => {
     const seen = new Set();
     let afterKey;
@@ -59,7 +63,7 @@ export async function refreshEarlyWatch({ db, signal }, now = Date.now(), discov
         };
         const metrics = { address: pool.poolAddress, name: pool.name, mint: base.address, tvl: pool.tvl,
           poolAgeHours: hours(pool.poolCreatedAt), tokenAgeHours: hours(base.created_at),
-          organicScore: pool.organicScore, security, observedAt: now };
+          organicScore: pool.organicScore, holders: pool.holders, security, observedAt: now };
         const volume = raw.volume == null || raw.volume === '' ? null : Number(raw.volume);
         pools.set(pool.poolAddress, { ...metrics, ...previous, ...(timeframe === '1h' || !previous.address ? {
           volumeChange: pool.volumeChangePct, uniqueTraders: pool.uniqueTraders,
@@ -73,8 +77,8 @@ export async function refreshEarlyWatch({ db, signal }, now = Date.now(), discov
   }));
   signal?.throwIfAborted();
   const completed = results.filter(result => result.status === 'fulfilled').length;
-  setMeta(db, 'early_watch_state', completed === 2 ? 'complete' : completed ? 'partial' : 'failed');
-  if (completed !== 2) throw results.find(result => result.status === 'rejected').reason;
+  setMeta(db, 'early_watch_state', completed === windows.length ? 'complete' : completed ? 'partial' : 'failed');
+  if (completed !== windows.length) throw results.find(result => result.status === 'rejected').reason;
   setMeta(db, 'early_watch', JSON.stringify([...pools.values()]));
   setMeta(db, 'early_watch_at', now);
 }

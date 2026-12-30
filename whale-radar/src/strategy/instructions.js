@@ -127,6 +127,7 @@ export function parsePositions(tx, includeRemovals = false) {
     const open = initial.get(a.position);
     const row = groups.get(key) ?? {
       position: a.position, pool: a.lb_pair, owner: open?.accounts.owner, sender: a.sender,
+      mints: [a.token_x_mint, a.token_y_mint, a.token_mint].filter(Boolean),
       kind: removing ? 'removed' : open ? 'opened' : 'added', lower: open?.lower ?? decoded.lower, upper: open?.upper ?? decoded.upper,
       activeBin: activeBins.get(a.lb_pair + ':' + a.position) ?? null,
       label: null, amounts: new Map(), decimals,

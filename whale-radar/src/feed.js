@@ -11,7 +11,7 @@ export function feedEvents(db, query = {}, now = Date.now()) {
   const args = [];
   const where = ['w.is_blacklisted=0'];
   for (const [key, expression] of Object.entries({
-    wallet: 'w.address', pool: "json_extract(e.detail,'$.pool')", mint: "json_extract(e.detail,'$.alertMarket.mint')",
+    wallet: 'w.address', pool: "json_extract(e.detail,'$.pool')",
     tier: "coalesce(json_extract(e.detail,'$.alertMarket.tier'),'UNKNOWN')",
   })) {
     if (typeof query[key] === 'string' && query[key]) {
@@ -19,6 +19,12 @@ export function feedEvents(db, query = {}, now = Date.now()) {
       args.push(query[key]);
     }
   }
+  if (typeof query.mint === 'string' && query.mint) {
+    where.push(`(json_extract(e.detail,'$.alertMarket.mint')=? OR EXISTS
+      (SELECT 1 FROM json_each(e.detail,'$.mints') WHERE value=?))`);
+    args.push(query.mint, query.mint);
+  }
+  if (query.openings) where.push("coalesce(json_extract(e.detail,'$.kind'),'opened')='opened'");
   if (query.delivery) {
     where.push('e.happened_at>=? AND d.sent_at IS NULL AND coalesce(d.retry_at,0)<=?');
     args.push(now - maxAgeMs, now);
@@ -33,6 +39,9 @@ export function feedEvents(db, query = {}, now = Date.now()) {
     ' ORDER BY e.happened_at ' + (query.delivery ? 'ASC' : 'DESC') + ',e.signature,e.position' +
     (query.delivery ? '' : ' LIMIT ? OFFSET ?')).all(...args, ...(query.delivery ? [] : [size, (page - 1) * size]));
   const filters = settings.load();
+  const { alert, watch } = settings.loadConfig();
+  const watchedWallets = new Set(watch.wallet);
+  const watchedTokens = new Set(watch.token);
   const markets = new Map(latestPools(db).map(pool => [pool.address, pool]));
   const early = new Map(earlyPools(db, now).map(pool => [pool.address, pool]));
   const enabled = getMeta(db, 'public_telegram_state') === 'enabled';
@@ -47,7 +56,10 @@ export function feedEvents(db, query = {}, now = Date.now()) {
     const confluence = quality === 'verified' && signal?.confluenceReady === true && event.alertMarket?.mint === signal.mint &&
       Math.abs(signal.observedAt - event.timestamp) <= 360000;
     const favorite = Boolean(row.is_favorite);
-    const tier = event.alertMarket?.tier;
+    const tier = event.alertMarket?.tier ?? "UNKNOWN";
+    const watched = watchedWallets.has(event.wallet) ||
+      [event.alertMarket?.mint, market?.tokenX, market?.tokenY, ...event.mints ?? []].some(mint => watchedTokens.has(mint));
+    const security = market?.security ?? "UNKNOWN";
     const filter = favorite && filters.FAVORITE?.enabled ? filters.FAVORITE : filters[tier];
     const minimum = filter?.minDepositUsd ?? PUBLIC_OPENING_MIN_USD;
     const kind = event.kind ?? 'opened';
@@ -57,13 +69,19 @@ export function feedEvents(db, query = {}, now = Date.now()) {
     let status = 'pending';
     let reason = row.last_error ?? 'Awaiting Telegram';
     if (row.sent_at) { status = 'sent'; reason = 'Telegram confirmed'; }
-    else if (!enabled || event.timestamp < since || now - event.timestamp > maxAgeMs) {
+    else if (!enabled || !alert.enabled || event.timestamp < Math.max(since, alert.enabledAt) || now - event.timestamp > maxAgeMs) {
       status = 'skipped';
-      reason = !enabled ? 'Telegram disabled or unavailable' : 'Outside live delivery window';
+      reason = !enabled ? 'Telegram disabled or unavailable' : !alert.enabled ? 'Whale alerts paused' : 'Outside live delivery window';
+    } else if (kind !== 'opened' && !alert.includeUpdates) {
+      status = 'skipped'; reason = 'Opening alerts only';
+    } else if (settings.qualities.indexOf(quality) < settings.qualities.indexOf(alert.minQuality)) {
+      status = 'skipped'; reason = 'Below minimum wallet quality';
+    } else if (alert.requireSecurity && security !== 'VALID') {
+      if (security === 'REJECT') status = 'skipped';
+      reason = security === 'REJECT' ? 'Fails optional security checks' : 'Security evidence pending';
     } else if (exit && !deposit && !favorite && quality !== 'verified') {
       status = 'skipped'; reason = 'Exit alerts require a favorite or verified wallet';
-    } else if (!tier && !(favorite && filters.FAVORITE?.enabled)) reason = 'Market tier pending';
-    else if (!filter?.enabled || event.timestamp < filter.enabledAt) {
+    } else if (!filter?.enabled || event.timestamp < filter.enabledAt) {
       status = 'skipped'; reason = 'Alert category disabled at event time';
     } else if (deposit && value == null) reason = 'Transaction amount pending';
     else if (deposit && value < minimum) {
@@ -76,13 +94,13 @@ export function feedEvents(db, query = {}, now = Date.now()) {
       market.binStep, market.tokenX === SOL) : null;
     const mints = new Set((event.transfers ?? []).map(transfer => transfer.mint));
     return { ...event, id: event.signature + ':' + event.position, poolAddress: event.pool,
-      at: new Date(event.timestamp).toISOString(), kind, quality, smartLpStatus: quality, favorite, confluence,
+      at: new Date(event.timestamp).toISOString(), kind, quality, smartLpStatus: quality, favorite, confluence, watched, tier, security,
       value, minimum, openingRangePct, strategy: event.label,
       depositSide: mints.size > 1 ? 'double' : mints.has(SOL) ? 'sol' : mints.size ? 'token' : null,
       status, reason, sentAt: row.sent_at, attempts: row.attempts ?? 0,
-      ready: status === 'pending' && (tier || favorite && filters.FAVORITE?.enabled) && (!deposit || value != null),
+      ready: status === 'pending' && (!alert.requireSecurity || security === 'VALID') && (!deposit || value != null),
       transactionUrl: 'https://solscan.io/tx/' + encodeURIComponent(event.signature),
-      pool: { pair: market?.name || event.pool, tokens, tvlUsd: market?.tvl, volume24hUsd: market?.volume24,
+      pool: { createdAt: market?.createdAt, holders: market?.holders ?? signal?.holders, pair: market?.name || event.pool, tokens, tvlUsd: market?.tvl, volume24hUsd: market?.volume24,
         baseFeePct: market?.baseFeePct, dynamicFeePct: market?.dynamicFeePct, binStep: market?.binStep,
         feeTvlPct: market?.feeTvl == null ? null : market.feeTvl * 100,
         poolUrl: 'https://app.meteora.ag/dlmm/' + encodeURIComponent(event.pool) } };

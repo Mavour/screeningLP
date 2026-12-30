@@ -45,6 +45,14 @@ export function normalizePool(row) {
   const tvl = finite(row.tvl);
   const fees1 = finite(row.fees?.['1h']);
   const fees24 = finite(row.fees?.['24h']);
+  const assets = [x, y].filter(item => item?.address && !constants.QUOTE_MINTS.has(item.address));
+  const revoked = (asset, authority) => asset[authority + '_authority_disabled'] === true ||
+    asset['has_' + authority + '_authority'] === false;
+  const active = (asset, authority) => asset[authority + '_authority_disabled'] === false ||
+    asset['has_' + authority + '_authority'] === true;
+  const security = row.is_blacklisted === true || assets.some(asset => active(asset, 'mint') || active(asset, 'freeze')) ? 'REJECT' :
+    row.is_blacklisted === false && x?.address && y?.address && assets.every(asset => revoked(asset, 'mint') && revoked(asset, 'freeze'))
+      ? 'VALID' : 'UNKNOWN';
   const risks = [];
   if (row.is_blacklisted === true) risks.push('Meteora blacklist');
   if (token?.freeze_authority_disabled === false) risks.push('Freeze authority');
@@ -59,8 +67,8 @@ export function normalizePool(row) {
     apr: tvl > 0 && fees24 != null ? fees24 / tvl * 365 : null,
     createdAt: timestamp(row.created_at), binStep: finite(row.pool_config?.bin_step),
     baseFeePct: finite(row.pool_config?.base_fee_pct), dynamicFeePct: finite(row.dynamic_fee_pct),
-    supply: finite(token?.total_supply), currentPrice: finite(row.current_price), risks,
-    blacklisted: row.is_blacklisted === true,
+    supply: finite(token?.total_supply), holders: finite(token?.holder_count ?? token?.holders), currentPrice: finite(row.current_price), risks,
+    blacklisted: row.is_blacklisted === true, security,
   };
 }
 

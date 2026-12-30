@@ -14,7 +14,7 @@ import { earlyAssessment, refreshEarlyWatch } from '../src/early-watch.js';
 import { feedEvents } from '../src/feed.js';
 import { publicTelegramDelivery } from '../src/notify/public-telegram.js';
 import { catchUp } from '../src/realtime/catch-up.js';
-import { processPublicInbox, publicWatchAddresses } from '../src/realtime/public-worker.js';
+import { processPublicInbox, publicWatchAddresses, refreshRecentPools } from '../src/realtime/public-worker.js';
 import { IDL, PROGRAM } from '../src/strategy/instructions.js';
 import { enqueue } from '../src/realtime/worker.js';
 import { createWeb } from '../src/web/server.js';
@@ -185,5 +185,69 @@ it('replays add, remove and close in one confirmed transaction with separate tra
     await processPublicInbox({ db, providers, logger: log }, [mockPool]);
     expect(feedEvents(db).events).toMatchObject([{ kind: 'opened', closed: true, value: 750, removedUsd: 710,
       transfers: [{ mint: SOL }], withdrawalTransfers: [{ mint: SOL }] }]);
+  } finally { db.close(); }
+});
+
+it('delivers a verified opening from a quiet new pool under UNKNOWN, while retaining non-opening events in History', async () => {
+  const db = openDb(':memory:');
+  const now = Date.now();
+  const settings = filters.loadConfig();
+  const configured = { ...settings, alert: { ...settings.alert, minQuality: 'verified' },
+    watch: { wallet: [], token: [] } };
+  vi.spyOn(filters, 'loadConfig').mockReturnValue(configured);
+  vi.spyOn(filters, 'load').mockReturnValue({ ...configured.filters, UNKNOWN: { enabled: true, enabledAt: 0, minDepositUsd: 500 } });
+  const send = vi.fn().mockResolvedValue(new Response('{"ok":true}'));
+  vi.stubGlobal('fetch', send);
+  const providers = mockProviders(now);
+  const quiet = { address: mockPool, name: 'Quiet new pool', tokenX: SOL, tokenY: mockPosition,
+    createdAt: now, tvl: 1, volume24: 0, fees24: 0, feeTvl: 0, security: 'UNKNOWN' };
+  providers.openPoolPositions = async () => ({ positions: new Map(), pool: quiet });
+  providers.openingMarkets = async () => new Map();
+  providers.positionAdds = async () => [{ eventType: 'add', signature: mockSignature, positionAddress: mockPosition,
+    poolAddress: mockPool, userAddress: mockWallet, ixIndex: 0, totalUsd: 500 }];
+  try {
+    touchWallet(db, mockWallet, now);
+    db.prepare(`INSERT INTO smart_lp_evaluations(wallet,starts_at,ends_at,cohort,status)
+      VALUES (?,?,?,'candidate','verified')`).run(mockWallet, now - 10800000, now - 3600000);
+    setMeta(db, 'early_watch_state', 'failed');
+    setMeta(db, 'public_snapshot_at', now);
+    setMeta(db, 'public_telegram_since', now - 10000);
+    const deliver = publicTelegramDelivery(db, log, { RADAR_PUBLIC_TELEGRAM: '1', TELEGRAM_BOT_TOKEN: 'fake', RADAR_CHAT_ID: '42' });
+    expect(publicWatchAddresses(db)).toEqual([mockWallet]);
+    enqueue(db, [mockSignature], now, mockWallet);
+    await processPublicInbox({ db, providers, logger: log }, []);
+    savePublicOpening(db, { position: mockPosition, signature: signature(17), timestamp: now, kind: 'added',
+      wallet: mockWallet, pool: mockPool, openingDepositUsd: 1000 });
+    expect(feedEvents(db, { openings: true }).events).toMatchObject([{ quality: 'verified',
+      tier: 'UNKNOWN', value: 500, ready: true, security: 'UNKNOWN', pool: { tvlUsd: 1, volume24hUsd: 0 } }]);
+    expect(feedEvents(db).events.find(event => event.kind === 'added')).toMatchObject({ status: 'skipped', reason: 'Opening alerts only' });
+    configured.alert.requireSecurity = true;
+    expect(feedEvents(db, { openings: true }).events[0]).toMatchObject({ ready: false, reason: 'Security evidence pending' });
+    await deliver();
+    expect(send).not.toHaveBeenCalled();
+    configured.alert.requireSecurity = false;
+    await deliver();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(send.mock.calls[0][1].body).text).toContain('Posisi baru · UNKNOWN');
+    expect(JSON.parse(send.mock.calls[0][1].body).text).toContain('Deposit pembukaan  US$500');
+    expect(feedEvents(db, { openings: true }).events[0].status).toBe('sent');
+  } finally { db.close(); }
+});
+
+it('subscribes new and token-watch pools without requiring pool metrics, and stops token pool targeting after removal', async () => {
+  const db = openDb(':memory:');
+  const settings = filters.loadConfig();
+  const mint = mockPosition;
+  const tokenPool = SOL;
+  const configured = { ...settings, watch: { wallet: [], token: [mint] } };
+  vi.spyOn(filters, 'loadConfig').mockReturnValue(configured);
+  const providers = { recentPools: async () => [{ address: mockPool, tvl: 0, volume: 0 }],
+    recentTokenPools: vi.fn(async () => [{ address: tokenPool }]) };
+  try {
+    await refreshRecentPools({ db, providers });
+    expect(providers.recentTokenPools).toHaveBeenCalledWith(mint);
+    expect(publicWatchAddresses(db)).toEqual([mockPool, tokenPool, mint]);
+    configured.watch.token = [];
+    expect(publicWatchAddresses(db)).toEqual([mockPool]);
   } finally { db.close(); }
 });

@@ -1,16 +1,19 @@
 const { readJson, writeJson, DATA_DIR } = require("./jsonStore");
+const { PublicKey } = require("@solana/web3.js");
 const { parse } = require("dotenv");
 const { readFileSync, openSync, closeSync, unlinkSync, mkdirSync } = require("node:fs");
 const { join } = require("node:path");
 const { MENU } = require("../lib/constants");
 const defaults = require("../../config/indicators.default");
 
-const TIERS = ["DEGEN", "SEMI", "SAVE", "FAVORITE"];
+const TIERS = ["DEGEN", "SEMI", "SAVE", "FAVORITE", "UNKNOWN"];
 const FILE = "smart-whale-config.json";
+const qualities = ["observed", "candidate", "verified"];
+const alertDefaults = { enabled: true, enabledAt: 0, minQuality: "observed", requireSecurity: false, includeUpdates: false };
 const walletDefaults = { minWinRatePct: 50, minNetRoiPct: 0, minPositiveWeeks: 3, maxRealizedDrawdownSol: 0 };
 const earlyDefaults = { minTvlUsd: 5000, minVolume5mUsd: 1000, minVolume1hUsd: 10000,
   maxTokenAgeHours: 168, maxPoolAgeHours: 48, minVolumeChangePct: 0, minUniqueTraders: 10,
-  minOrganicScore: 50, minFeeTvlPct: 0 };
+  minOrganicScore: 50, minFeeTvlPct: 0, minHolders: 0 };
 
 function amount(value) {
   if (!["string", "number"].includes(typeof value) || !String(value).trim() ||
@@ -39,7 +42,13 @@ function storedConfig() {
 
 function loadConfig() {
   const stored = storedConfig();
-  if (stored?.version === 1) return { ...stored, wallet: { ...walletDefaults, ...stored.wallet } };
+  if (stored?.version === 1 || stored?.version === 2) return {
+    ...stored, version: 2, establishedEnabled: stored.establishedEnabled === true,
+    wallet: { ...walletDefaults, ...stored.wallet }, early: { ...earlyDefaults, ...stored.early },
+    watch: { wallet: [], token: [], ...stored.watch },
+    alert: { ...alertDefaults, ...stored.alert },
+    filters: { UNKNOWN: { enabled: true, enabledAt: 0, minDepositUsd: 2000 }, ...stored.filters },
+  };
   if (stored) throw new Error("Unsupported Smart Whale settings version");
   const saved = readJson("radar-alert-filters.json", {}) ?? {};
   let radarEnv = {};
@@ -50,7 +59,8 @@ function loadConfig() {
     return [tier, { enabled: typeof row.enabled === "boolean" ? row.enabled : tier !== "FAVORITE",
       enabledAt: Number.isSafeInteger(row.enabledAt) ? row.enabledAt : 0, minDepositUsd: legacyMinimum(tier, row, saved, { ...radarEnv, ...process.env }) }];
   }));
-  return { version: 1, revision: 0, established: { ...defaults, ...readJson("user-config.json", {}) },
+  return { version: 2, revision: 0, establishedEnabled: false, watch: { wallet: [], token: [] },
+    alert: { ...alertDefaults }, established: { ...defaults, ...readJson("user-config.json", {}) },
     early: { ...earlyDefaults }, wallet: { ...walletDefaults }, filters };
 }
 
@@ -76,7 +86,7 @@ function update(edit) {
 }
 
 function initialize() {
-  return storedConfig() ? loadConfig() : update(() => {});
+  return storedConfig()?.version === 2 ? loadConfig() : update(() => {});
 }
 
 function load() { return loadConfig().filters; }
@@ -111,6 +121,37 @@ function setWallet(key, value) {
   return update(({ wallet }) => { wallet[key] = number; });
 }
 
+function toggleEstablished() {
+  return update(config => { config.establishedEnabled = !config.establishedEnabled; });
+}
+
+function setAlert(key, value) {
+  if (key === "minQuality" && qualities.includes(value)) {
+    return update(({ alert }) => { alert.minQuality = value; });
+  }
+  if (!["enabled", "requireSecurity", "includeUpdates"].includes(key)) throw new Error("Unknown alert setting");
+  return update(({ alert }) => {
+    alert[key] = !alert[key];
+    if (key === "enabled" && alert.enabled) alert.enabledAt = Date.now();
+  });
+}
+
+function setWatch(kind, raw, add) {
+  if (kind !== "wallet" && kind !== "token") throw new Error("Unknown watchlist");
+  if (typeof raw !== "string" || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(raw.trim())) {
+    throw new Error("Enter a valid Solana address");
+  }
+  let address;
+  try { address = new PublicKey(raw.trim()).toBase58(); }
+  catch { throw new Error("Enter a valid Solana address"); }
+  return update(({ watch }) => {
+    const list = new Set(watch[kind]);
+    if (add) list.add(address);
+    else list.delete(address);
+    watch[kind] = [...list];
+  });
+}
+
 function setEstablished(key, raw) {
   const meta = Object.values(MENU).find(group => Object.hasOwn(group, key))?.[key];
   if (!meta) throw new Error("Unknown Established setting");
@@ -137,4 +178,4 @@ function reset(group) {
   });
 }
 
-module.exports = { TIERS, load, loadConfig, initialize, update, toggle, setMinimum, setEarly, earlyDefaults, setWallet, setEstablished, reset };
+module.exports = { TIERS, load, loadConfig, initialize, update, toggle, setMinimum, setEarly, earlyDefaults, setWallet, setEstablished, toggleEstablished, setAlert, setWatch, qualities, reset };

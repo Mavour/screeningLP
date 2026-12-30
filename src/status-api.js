@@ -46,19 +46,21 @@ function buildSnapshot({ scan = {}, config = {}, runtime, now = Date.now(), dayT
   const alerts = [];
   const addAlert = (id, level, message, at = updatedAt) => alerts.push({ id, level, message, ts: at });
   let status = "ok";
-  if (!validLastScanAt) {
+  const enabled = config.establishedEnabled !== false;
+  if (!enabled) addAlert("scan-disabled", "info", "Established Scanner nonaktif");
+  if (enabled && !validLastScanAt) {
     status = "warn";
     addAlert("scan-starting", "warn", "Menunggu hasil scan berhasil pertama");
   }
-  if (scan.paused) {
+  if (enabled && scan.paused) {
     status = "warn";
     addAlert("scan-paused", "info", "Scanner dijeda melalui bot");
   }
-  if (scan.lastScanFailed || Number(scan.errors) > 0) {
+  if (enabled && (scan.lastScanFailed || Number(scan.errors) > 0)) {
     status = "warn";
     addAlert("scan-errors", "warn", "Scan terakhir gagal atau sebagian sumber data bermasalah", iso(scan.lastErrorAt) || updatedAt);
   }
-  if (validLastScanAt && now - Date.parse(validLastScanAt) > scanStaleAfterSec * 1000) {
+  if (enabled && validLastScanAt && now - Date.parse(validLastScanAt) > scanStaleAfterSec * 1000) {
     status = scan.paused ? "warn" : "error";
     addAlert("scan-stale", scan.paused ? "warn" : "critical", "Hasil screening sudah basi", validLastScanAt);
   }
