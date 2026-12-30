@@ -57,7 +57,7 @@ export function isAddress(value) {
   catch { return false; }
 }
 
-function scope(tx) {
+export function scope(tx) {
   const inner = new Map((tx.meta.innerInstructions ?? []).map(group => [group.index, group.instructions]));
   return tx.transaction.message.instructions.flatMap((instruction, index) => {
     const children = inner.get(index) ?? [];

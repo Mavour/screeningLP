@@ -163,7 +163,8 @@ export function publicStreamProviders(signal) {
 async function verifyStoredOpenings({ db, providers, logger, signal }, now) {
   const pending = db.prepare(`SELECT e.signature,e.position,json_extract(e.detail,'$.pool') AS pool,w.address AS wallet
     FROM public_activity_events e JOIN wallets w ON w.address=json_extract(e.detail,'$.wallet') AND w.is_blacklisted=0
-    WHERE coalesce(json_extract(e.detail,'$.kind'),'opened')='opened' AND json_extract(e.detail,'$.openingDepositUsd') IS NULL
+    WHERE coalesce(json_extract(e.detail,'$.protocol'),'dlmm')='dlmm'
+      AND coalesce(json_extract(e.detail,'$.kind'),'opened')='opened' AND json_extract(e.detail,'$.openingDepositUsd') IS NULL
       AND coalesce(json_extract(e.detail,'$.openingDepositCheckedAt'),0)<=?
     ORDER BY json_extract(e.detail,'$.openingDepositCheckedAt'),e.happened_at DESC LIMIT 12`).all(now - 15 * 60000);
   if (!pending.length) return;
@@ -192,7 +193,7 @@ export async function refreshPublicMarket({ db, providers, logger, signal }, now
   const listed = await providers.marketPools();
   const pools = new Map(listed.map(row => [row.address, row]));
   const tracked = db.prepare(`SELECT pool FROM whale_deposits UNION SELECT json_extract(detail,'$.pool') AS pool
-    FROM public_activity_events WHERE happened_at>=? ORDER BY pool`).pluck().all(now - 3600000).filter(isAddress);
+    FROM public_activity_events WHERE happened_at>=? AND coalesce(json_extract(detail,'$.protocol'),'dlmm')='dlmm' ORDER BY pool`).pluck().all(now - 3600000).filter(isAddress);
   const rows = await parallel([...new Set([...pools.keys(), ...tracked])], 4, async address => {
     const raw = pools.get(address) ?? await providers.marketPool(address);
     if (!isAddress(raw.address) || raw.address !== address) throw new Error('Invalid Meteora market pool');
@@ -204,7 +205,7 @@ export async function refreshPublicMarket({ db, providers, logger, signal }, now
   if (!results.length) throw new Error('No market updates available');
   await verifyStoredOpenings({ db, providers, logger, signal }, now);
   const pending = db.prepare(`SELECT detail FROM public_activity_events
-    WHERE json_extract(detail,'$.alertMarket') IS NULL
+    WHERE coalesce(json_extract(detail,'$.protocol'),'dlmm')='dlmm' AND json_extract(detail,'$.alertMarket') IS NULL
       AND coalesce(json_extract(detail,'$.marketCheckedAt'),0)<=?
     ORDER BY coalesce(json_extract(detail,'$.marketCheckedAt'),0),happened_at DESC LIMIT 40`)
     .pluck().all(now - 120000).map(JSON.parse);

@@ -1,4 +1,5 @@
 import { pathToFileURL } from 'node:url';
+import { telegramEscape, telegramWallet, walletPortfolio } from '../wallet-links.js';
 import { feedEvents } from '../feed.js';
 import { SOL, PUBLIC_OPENING_MIN_USD, config } from '../config.js';
 import { http } from '../clients/http.js';
@@ -28,8 +29,9 @@ export function publicTelegramMessage(event, report, dashboardUrl = '') {
   const { pool, alertMarket } = event;
   const kind = event.kind ?? 'opened';
   const title = { opened: 'Posisi baru', added: 'Tambah likuiditas', removed: 'Tarik likuiditas', closed: 'Tutup posisi' }[kind];
+  const walletLine = 'Wallet  ' + clean(event.wallet);
   const text = [
-    '🐋 Whale Radar · ' + title + (event.tier || alertMarket?.tier ? ' · ' + (event.tier ?? alertMarket.tier) : ''), clean(pool.pair) + ' · ' + (event.quality ?? 'Observed whale'), '',
+    '🐋 Whale Radar · ' + title + (event.tier || alertMarket?.tier ? ' · ' + (event.tier ?? alertMarket.tier) : ''), clean(pool.pair) + (event.protocol ? ' · ' + event.protocol : '') + ' · ' + (event.quality ?? 'Observed whale'), '',
     ...(alertMarket ? ['Koin LP  ' + clean(alertMarket.symbol || alertMarket.mint) +
       (alertMarket.isMajor ? ' · Aset mayor' : '')] : []),
     ...(event.watched ? ['Watchlist  Ya'] : []),
@@ -42,13 +44,13 @@ export function publicTelegramMessage(event, report, dashboardUrl = '') {
     ...(event.removedUsd != null ? ['Likuiditas ditarik  ' + usd(event.removedUsd)] : []),
     ...(event.closed && kind !== 'closed' ? ['Posisi ditutup dalam transaksi ini'] : []),
     ...(event.confluence ? ['Prioritas  Confluence'] : []),
-    'Wallet  ' + clean(event.wallet), 'Strategi  ' + clean(event.strategy),
+    walletLine, 'Strategi  ' + clean(event.strategy),
     'Sisi deposit  ' + (depositSides[event.depositSide] ?? '–'), 'Range pembukaan  ' + openingRange(event),
     'Waktu transaksi  ' + time,
     ...(event.smartLpStatus === 'verified' ? ['Status wallet  Verified Smart LP'] : []),
     '', ...poolFacts(pool), '', 'Sumber  ' + report.source +
       (alertMarket?.marketCapUsd > 0 && alertMarket.marketCapSource !== 'Meteora' ? ' + DEX Screener' : ''),
-  ].join('\n');
+  ].map(line => line === walletLine ? 'Wallet  ' + telegramWallet(event.wallet ?? '–') : telegramEscape(line)).join('\n');
   const buttons = [{ text: 'Pool Meteora', url: pool.poolUrl }, { text: 'Transaksi Solscan', url: event.transactionUrl }];
   if (dashboardUrl) {
     try {
@@ -69,7 +71,10 @@ export function publicTelegramMessage(event, report, dashboardUrl = '') {
     copy_text: { text: mint },
   }));
   const inline_keyboard = copyButtons.length ? [buttons, copyButtons] : [buttons];
-  return { text, link_preview_options: { is_disabled: true }, reply_markup: { inline_keyboard } };
+  const portfolio = walletPortfolio(event.wallet);
+  if (portfolio) inline_keyboard.push([{ text: 'Wallet LP Agent', url: portfolio },
+    { text: 'Copy wallet', copy_text: { text: event.wallet } }]);
+  return { text, parse_mode: 'HTML', link_preview_options: { is_disabled: true }, reply_markup: { inline_keyboard } };
 }
 
 export function publicTelegramDelivery(db, logger, env = process.env, signal) {

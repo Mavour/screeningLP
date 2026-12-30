@@ -98,14 +98,15 @@ export function feedEvents(db, query = {}, now = Date.now()) {
     const openingRangePct = bins && tokens.length === 2 ? relativePriceRange(bins.lower, bins.upper, bins.active,
       market.binStep, market.tokenX === SOL) : null;
     const mints = new Set((event.transfers ?? []).map(transfer => transfer.mint));
+    const protocol = event.protocol === 'dlmm_pro' ? 'DLMM Pro' : 'DLMM';
     return { ...event, id: event.signature + ':' + event.position, poolAddress: event.pool,
-      at: new Date(event.timestamp).toISOString(), kind, quality, smartLpStatus: quality, favorite, confluence, watched, tier, security, tokenCreatedAt,
+      at: new Date(event.timestamp).toISOString(), kind, quality, smartLpStatus: quality, favorite, confluence, watched, tier, security, tokenCreatedAt, protocol,
       value, minimum, openingRangePct, strategy: event.label,
       depositSide: mints.size > 1 ? 'double' : mints.has(SOL) ? 'sol' : mints.size ? 'token' : null,
       status, reason, sentAt: row.sent_at, attempts: row.attempts ?? 0,
       ready: status === 'pending' && (!alert.requireSecurity || security === 'VALID') && (!deposit || value != null),
       transactionUrl: 'https://solscan.io/tx/' + encodeURIComponent(event.signature),
-      pool: { createdAt: market?.createdAt, holders: market?.holders ?? signal?.holders, pair: market?.name || event.pool, tokens, tvlUsd: market?.tvl, volume24hUsd: market?.volume24,
+      pool: { createdAt: market?.createdAt, holders: market?.holders ?? signal?.holders, pair: market?.name || event.poolName || event.pool, tokens, tvlUsd: market?.tvl, volume24hUsd: market?.volume24,
         baseFeePct: market?.baseFeePct, dynamicFeePct: market?.dynamicFeePct, binStep: market?.binStep,
         feeTvlPct: market?.feeTvl == null ? null : market.feeTvl * 100,
         poolUrl: 'https://app.meteora.ag/dlmm/' + encodeURIComponent(event.pool) } };

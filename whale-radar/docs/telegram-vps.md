@@ -26,6 +26,16 @@ Wallet verified, favorit, dan watchlist dipantau langsung lintas pool. Watchlist
 
 Telegram memproses event maksimal 10 menit dari waktu transaksi dan mulai setelah opt-in. Status `sent` memerlukan respons sukses dari Telegram. Jika jaringan putus setelah Telegram menerima pesan, retry bisa menghasilkan duplikat karena Telegram tidak menyediakan kunci idempotensi untuk `sendMessage`. Closing tanpa pengembalian likuiditas tidak memiliki nominal deposit.
 
+## Dashboard iPhone dan sesi
+
+Buka dashboard lewat HTTPS, pilih **Remember this device** saat sign in, lalu pilih **Share → Add to Home Screen** di Safari. Jalankan sign in dari ikon Home Screen jika iOS meminta login untuk konteks aplikasi itu. Sesi perangkat disimpan selama 30 hari di database Radar dan tetap berlaku setelah proses direstart memakai database yang sama. **Sign out** mencabut sesi tersebut. Endpoint Basic dan Bearer yang sudah digunakan tetap tersedia.
+
+## Coverage alert
+
+Early Watch menampilkan sampel pool DLMM dan DLMM Pro dari Discovery Meteora. **Show matches** menerapkan filter Early Watch. Health menunjukkan status stream dan, secara terpisah, kelengkapan enrichment. Kegagalan metrik pool tidak menghapus opening yang terbukti. Pengiriman deposit tetap memakai nominal USD yang tersedia dan pengaturan tier, termasuk UNKNOWN.
+
+DLMM Pro kini dikenali melalui instruksi dan event CPI SDK resmi yang cocok dengan pool, posisi, akun NFT, dan event authority. Histori menampilkan lifecycle dan transfer token tanpa mengisi USD dari harga saat ini. Belum ada jalur valuasi transaksi USD Pro yang divalidasi untuk alert deposit.
+
 ## Buka dashboard melalui IP dan port
 
 Radar tetap mendengarkan di `127.0.0.1:9011`. Gunakan Nginx untuk menyajikan `https://VPS_IP:9443/web`. Gunakan port 9443 yang kosong dan izinkan TCP 9443 di firewall VPS serta firewall cloud. Ganti `VPS_IP` dengan alamat publik VPS pada contoh berikut.

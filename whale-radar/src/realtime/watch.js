@@ -85,6 +85,19 @@ export function watchActivity(ctx, options = {}) {
     const subscriptions = new Map();
     const caughtUp = new Set();
     const received = new Map();
+    let durableCatchUp;
+    function retryCatchUp() {
+      if (durableCatchUp) return;
+      const unfinished = wallets.filter(wallet => !caughtUp.has(wallet));
+      if (!unfinished.length) return;
+      durableCatchUp = reconcile(unfinished).then(results => {
+        if (socket !== stream) return;
+        results.forEach((result, index) => { if (result.value) caughtUp.add(unfinished[index]); });
+        state(caughtUp.size === wallets.length ? 'connected' : 'catchup_partial', wallets.length);
+      }).catch(error => logger.warn({ reason: error.message }, 'WebSocket catch-up retry failed'))
+        .finally(() => { pending.delete(durableCatchUp); durableCatchUp = null; });
+      pending.add(durableCatchUp);
+    }
     stream.on('open', () => {
       lastPong = Date.now();
       for (const [i, wallet] of wallets.entries()) {
@@ -96,6 +109,7 @@ export function watchActivity(ctx, options = {}) {
         else {
           stream.ping();
           if (!options.durable || caughtUp.size === wallets.length) state('connected', wallets.length);
+          else retryCatchUp();
         }
       }, 30000);
     });
@@ -114,15 +128,9 @@ export function watchActivity(ctx, options = {}) {
         subscriptions.set(payload.result, wallets[payload.id - 1]);
         if (subscriptions.size === wallets.length) {
           state(options.durable ? 'catching_up' : 'connected', wallets.length);
+          if (options.durable) { retryCatchUp(); return; }
           const work = reconcile(wallets).then(results => {
             if (socket !== stream) return;
-            if (options.durable) {
-              if (results.every(result => result.value)) {
-                for (const wallet of wallets) caughtUp.add(wallet);
-                state('connected', wallets.length);
-              } else stream.terminate();
-              return;
-            }
             results.forEach((result, index) => {
               if (!result.value) return;
               const wallet = wallets[index];

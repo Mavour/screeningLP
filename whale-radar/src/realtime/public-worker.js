@@ -5,6 +5,7 @@ import { smartLpStatus } from '../discovery/smart-lp.js';
 import { catchUp } from './catch-up.js';
 import { getMeta, latestPools, refreshProfile, savePublicOpening, savePublicPosition, setMeta, snapshot, touchWallet } from '../db.js';
 import { openingDepositUsd, serializePublicOpening } from '../public-snapshot.js';
+import { parseProPositions, PRO_PROGRAM } from '../strategy/dlmm-pro.js';
 import { classifyOpeningMarket } from '../opening-market.js';
 import { accountOwner, closureEvents, isAddress, parsePositions, PROGRAM } from '../strategy/instructions.js';
 
@@ -13,7 +14,11 @@ export function publicWatchPools(db) {
   const recent = JSON.parse(getMeta(db, 'public_recent_pools') ?? '[]').filter(isAddress);
   const byToken = JSON.parse(getMeta(db, 'public_token_watch_pools') ?? '{}');
   const tokenPools = settings.loadConfig().watch.token.flatMap(mint => byToken[mint] ?? []).filter(isAddress);
-  if (selected.length || recent.length || tokenPools.length) return [...new Set([...recent, ...tokenPools, ...selected])];
+  const pro = JSON.parse(getMeta(db, 'early_watch') ?? '[]').filter(row => row.protocol === 'dlmm_pro' && isAddress(row.address))
+    .sort((a, b) => (a.poolAgeHours ?? Infinity) - (b.poolAgeHours ?? Infinity)).slice(0, 12).map(row => row.address);
+  if (selected.length || recent.length || tokenPools.length || pro.length) {
+    return [...new Set([...recent, ...tokenPools, ...selected, ...pro])];
+  }
   return latestPools(db).filter(pool => !pool.blacklisted && isAddress(pool.address))
     .sort((a, b) => (b.volume24 ?? 0) - (a.volume24 ?? 0)).slice(0, 12).map(pool => pool.address);
 }
@@ -46,8 +51,8 @@ export function publicWatchAddresses(db) {
 }
 
 export function publicLiquidityLogs(logs) {
-  return logs.some(line => line.startsWith('Program ' + PROGRAM + ' invoke')) &&
-    logs.some(line => /^Program log: Instruction: (?:AddLiquidity|RemoveLiquidity|RemoveAllLiquidity|ClosePosition)/.test(line));
+  return logs.some(line => [PROGRAM, PRO_PROGRAM].some(program => line.startsWith('Program ' + program + ' invoke'))) &&
+    logs.some(line => /^Program log: Instruction: (?:OpenPosition|AddLiquidity|RemoveLiquidity|RemoveAllLiquidity|ClosePosition)/.test(line));
 }
 
 export async function pollPublicPools(ctx, pools) {
@@ -144,6 +149,18 @@ async function processSignature(ctx, signature, pools) {
   const sources = new Set(db.prepare('SELECT address FROM public_inbox_sources WHERE signature=?').pluck().all(signature));
   const watched = (pool, wallet, mints = []) => pools.has(pool) || tracked.has(wallet) || sources.has(pool) ||
     sources.has(wallet) || mints.some(mint => tokens.has(mint) || sources.has(mint));
+  const pro = parseProPositions(tx).filter(row => watched(row.pool, row.wallet, row.mints));
+  if (pro.length) {
+    const market = new Map(JSON.parse(getMeta(db, 'early_watch') ?? '[]').map(row => [row.address, row.name]));
+    db.transaction(() => {
+      for (const row of pro) {
+        if (db.prepare('SELECT is_blacklisted FROM wallets WHERE address=?').get(row.wallet)?.is_blacklisted) continue;
+        touchWallet(db, row.wallet, Date.now());
+        savePublicOpening(db, { ...row, signature, timestamp: at, poolName: market.get(row.pool) ?? null });
+      }
+      setMeta(db, 'public_last_verified_at', Date.now());
+    }).immediate();
+  }
   const parsed = parsePositions(tx, true);
   const closures = closureEvents(tx);
   for (const event of parsed) {
@@ -170,16 +187,18 @@ async function processSignature(ctx, signature, pools) {
       addGroup(owner, pool).closures.push(close.position);
     }
   }
-  if (!groups.size) return false;
+  if (!groups.size) return pro.length > 0;
   setMeta(db, 'public_last_liquidity_at', Date.now());
   const rows = await parallel([...groups.values()], 2, async group => {
     const observedAt = Date.now();
     const events = new Map();
+    let valuationPending = false;
     for (const event of group.liquidity) {
       const removing = event.kind === 'removed';
-      const indexed = removing ? await providers.positionRemoves(event.position) : await providers.positionAdds(event.position);
+      const indexed = await (removing ? providers.positionRemoves(event.position) : providers.positionAdds(event.position))
+        .catch(() => null);
       const usd = openingDepositUsd(indexed, signature, event.position, group.pool, group.wallet, removing ? 'remove' : 'add');
-      if (usd == null) throw new Error('Meteora has not indexed the transaction amount');
+      if (usd == null) valuationPending = true;
       const detail = { ...serializePublicOpening(event, group.wallet, signature, at), mints: event.mints };
       const row = events.get(event.position);
       if (row && removing) {
@@ -217,6 +236,7 @@ async function processSignature(ctx, signature, pools) {
     const alertMarket = classification && providers.openingMarkets ? await providers.openingMarkets([classification])
       .then(markets => markets.get(group.pool) ?? null).catch(() => classifyOpeningMarket(classification)) : null;
     persist(ctx, group, state, [...events.values()], alertMarket, signature, at, observedAt);
+    if (valuationPending) throw new Error('Meteora has not indexed the transaction amount');
     if (!state.current && group.liquidity.length) throw new Error('Current position snapshot pending');
   });
   if (rows.some(row => row.error)) throw rows.find(row => row.error).error;

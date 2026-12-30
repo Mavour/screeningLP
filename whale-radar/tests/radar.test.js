@@ -807,7 +807,7 @@ describe('dashboard and intelligence', () => {
     const result = await app.inject({ url, headers: { authorization: 'Bearer test-key' } });
     expect(result.statusCode).toBe(200);
     const body = result.json();
-    expect(body).toMatchObject({ agentId: 'alert', status: 'warn', metrics: { candidates: [] }, events: [] });
+    expect(body).toMatchObject({ agentId: 'alert', status: 'ok', metrics: { candidates: [] }, events: [] });
     const radar = body.metrics.whaleRadar;
     expect(radar.totals).toMatchObject({ wallets: 1, pools: 1, depositUsd: 2250 });
     expect(radar.openings[0]).toMatchObject({ verification: 'observed_whale', walletDepositUsd: 2250, openingDepositUsd: 2100,
@@ -822,7 +822,7 @@ describe('dashboard and intelligence', () => {
     const ctx = fixture(':memory:', { webPassword: await bcrypt.hash('private', 4) });
     setMeta(ctx.db, 'public_worker_started_at', ctx.now);
     setMeta(ctx.db, 'public_worker_heartbeat', ctx.now);
-    setMeta(ctx.db, 'public_stream_state', 'connected');
+    setMeta(ctx.db, 'public_stream_state', 'catching_up');
     const app = createWeb(ctx);
     cleanups.push(() => app.close());
     const headers = { authorization: 'Basic ' + Buffer.from('mock:private').toString('base64') };
@@ -831,7 +831,8 @@ describe('dashboard and intelligence', () => {
     const initial = (await app.inject({ url: '/web/public-status', headers })).json();
     setMeta(ctx.db, 'public_scan_completed_at', ctx.now);
     setMeta(ctx.db, 'public_market_at', ctx.now);
-    expect((await app.inject({ url: '/web/public-status', headers })).json().status).toBe('degraded');
+    setMeta(ctx.db, 'public_stream_state', 'connected');
+    expect((await app.inject({ url: '/web/public-status', headers })).json()).toMatchObject({ status: 'live', enrichmentPartial: true });
     for (const key of ['early_watch_state', 'public_scan_state', 'public_market_state', 'public_wallets_state']) setMeta(ctx.db, key, 'complete');
     setMeta(ctx.db, 'early_watch_at', ctx.now);
     setMeta(ctx.db, 'public_wallets_at', ctx.now);
@@ -839,6 +840,8 @@ describe('dashboard and intelligence', () => {
     expect(live.status).toBe('live');
     expect(live.revision).not.toBe(initial.revision);
     setMeta(ctx.db, 'public_market_state', 'failed');
+    expect(publicHealth(ctx.db, ctx.now)).toMatchObject({ status: 'live', enrichmentPartial: true });
+    setMeta(ctx.db, 'public_stream_state', 'reconnecting');
     expect(publicHealth(ctx.db, ctx.now).status).toBe('degraded');
     expect(publicHealth(ctx.db, ctx.now + 60000).status).toBe('offline');
   });

@@ -24,61 +24,73 @@ export function earlyAssessment(row, options, now = Date.now()) {
     confluenceReady: early && momentum && organic && fee && row.security === 'VALID' && fresh };
 }
 
-export function earlyPools(db, now = Date.now()) {
+export function earlyPools(db, now = Date.now(), includeAll = false) {
   const options = filters.loadConfig().early;
   const complete = getMeta(db, 'early_watch_state') === 'complete';
   return JSON.parse(getMeta(db, 'early_watch') ?? '[]').map(row => earlyAssessment(row, options, now))
     .map(row => complete ? row : { ...row, confluenceReady: false })
-    .filter(row => row.baseline && (row.early || row.poolAgeHours == null || row.tokenAgeHours == null))
-    .sort((a, b) => Number(b.confluenceReady) - Number(a.confluenceReady) ||
+    .filter(row => includeAll || row.baseline && (row.early || row.poolAgeHours == null || row.tokenAgeHours == null))
+    .sort((a, b) => Number(b.confluenceReady) - Number(a.confluenceReady) || Number(b.early) - Number(a.early) ||
       (b.volumeChange ?? -Infinity) - (a.volumeChange ?? -Infinity));
 }
 
+
 export async function refreshEarlyWatch({ db, signal }, now = Date.now(), discover = fetchDiscoveryPage) {
-  const options = filters.loadConfig().early;
-  const pools = new Map();
-  const configured = [['5m', options.minVolume5mUsd], ['1h', options.minVolume1hUsd]];
-  const windows = configured.some(([, minimum]) => minimum > 0) ? configured.filter(([, minimum]) => minimum > 0) : [['1h', 0]];
-  const results = await Promise.allSettled(windows.map(async ([timeframe, minimum]) => {
-    const seen = new Set();
-    let afterKey;
-    do {
-      signal?.throwIfAborted();
-      const response = await discover({ category: 'new', timeframe, afterKey,
-        filterBy: 'is_blacklisted=false && tvl>=' + options.minTvlUsd + ' && volume>=' + minimum });
-      if (!Array.isArray(response?.data)) throw new Error('Invalid Early Watch response');
-      for (const raw of response.data) {
-        const pool = normalizePool({ ...raw, discoveryTimeframe: timeframe });
-        if (pool.poolType !== 'dlmm' || !pool.poolAddress) continue;
-        const base = format.pickBaseToken(pool.tokenX, pool.tokenY);
-        if (!base?.address || constants.QUOTE_MINTS.has(base.address)) continue;
-        const previous = pools.get(pool.poolAddress) ?? {};
-        const security = pool.isBlacklisted || base.has_mint_authority === true || base.has_freeze_authority === true ||
-          pool.top10HolderPct > 40 ? 'REJECT' :
-          raw.is_blacklisted === false && base.has_mint_authority === false && base.has_freeze_authority === false &&
-          pool.top10HolderPct != null && pool.devBalancePct === 0 && pool.permanentLockPct >= 100 ? 'VALID' : 'UNKNOWN';
-        const hours = value => {
-          const minutes = format.ageMinutes(value) ?? format.parseIsoAgeMinutes(value);
-          return minutes == null ? null : minutes / 60;
-        };
-        const metrics = { address: pool.poolAddress, name: pool.name, mint: base.address, tvl: pool.tvl,
-          poolAgeHours: hours(pool.poolCreatedAt), tokenAgeHours: hours(base.created_at),
-          organicScore: pool.organicScore, holders: pool.holders, security, observedAt: now };
-        const volume = raw.volume == null || raw.volume === '' ? null : Number(raw.volume);
-        pools.set(pool.poolAddress, { ...metrics, ...previous, ...(timeframe === '1h' || !previous.address ? {
-          volumeChange: pool.volumeChangePct, uniqueTraders: pool.uniqueTraders,
-          feeTvlPct: pool.tvl > 0 && raw.fee != null ? Number(raw.fee) / pool.tvl * 100 : null,
-        } : {}), [timeframe === '5m' ? 'volume5' : 'volume1']: Number.isFinite(volume) ? volume : null });
-      }
-      afterKey = response.has_more ? response.after_key : null;
-      if (response.has_more && (!afterKey || seen.has(afterKey))) throw new Error('Early Watch discovery cursor did not advance');
-      if (afterKey) seen.add(afterKey);
-    } while (afterKey);
+  const queries = ['dlmm', 'dlmm_pro'].flatMap(protocol => ['5m', '1h'].map(timeframe => ({ protocol, timeframe })));
+  const results = await Promise.allSettled(queries.map(async ({ protocol, timeframe }) => {
+    signal?.throwIfAborted();
+    // shortcut: a bounded sample of recent pools per protocol and timeframe, increase with pagination if broader coverage is needed.
+    const response = await discover({ category: 'new', timeframe, pageSize: 24,
+      filterBy: 'pool_type=' + protocol + ' && is_blacklisted=false' });
+    if (!Array.isArray(response?.data)) throw new Error('Invalid Meteora Discovery response');
+    return response.data.filter(row => row.pool_type === protocol);
   }));
   signal?.throwIfAborted();
-  const completed = results.filter(result => result.status === 'fulfilled').length;
-  setMeta(db, 'early_watch_state', completed === windows.length ? 'complete' : completed ? 'partial' : 'failed');
-  if (completed !== windows.length) throw results.find(result => result.status === 'rejected').reason;
-  setMeta(db, 'early_watch', JSON.stringify([...pools.values()]));
-  setMeta(db, 'early_watch_at', now);
+  const complete = results.filter(result => result.status === 'fulfilled').length;
+  setMeta(db, 'early_watch_state', complete === queries.length ? 'complete' : complete ? 'partial' : 'failed');
+  setMeta(db, 'early_watch_sources', JSON.stringify(queries.map((query, i) => ({
+    ...query, status: results[i].status, pools: results[i].value?.length ?? null,
+  }))));
+  if (!complete) throw results[0].reason;
+  const previous = new Map(JSON.parse(getMeta(db, 'early_watch') ?? '[]').map(row => [row.address, row]));
+  const pools = new Map();
+  const hours = value => {
+    const minutes = format.ageMinutes(value) ?? format.parseIsoAgeMinutes(value);
+    return minutes == null ? null : minutes / 60;
+  };
+  for (const [i, result] of results.entries()) {
+    if (result.status !== 'fulfilled') continue;
+    const { protocol, timeframe } = queries[i];
+    for (const raw of result.value) {
+      const pool = normalizePool({ ...raw, discoveryTimeframe: timeframe });
+      const base = format.pickBaseToken(pool.tokenX, pool.tokenY);
+      if (!pool.poolAddress || !base?.address || constants.QUOTE_MINTS.has(base.address)) continue;
+      const security = pool.isBlacklisted || base.has_mint_authority === true || base.has_freeze_authority === true ||
+        pool.top10HolderPct > 40 ? 'REJECT' :
+        raw.is_blacklisted === false && base.has_mint_authority === false && base.has_freeze_authority === false &&
+        pool.top10HolderPct != null && pool.devBalancePct === 0 && pool.permanentLockPct >= 100 ? 'VALID' : 'UNKNOWN';
+      const prior = pools.get(pool.poolAddress);
+      const volume = raw.volume == null || raw.volume === '' ? null : Number(raw.volume);
+      const fee = raw.fee == null || raw.fee === '' ? null : Number(raw.fee);
+      pools.set(pool.poolAddress, {
+        ...prior, address: pool.poolAddress, name: pool.name, mint: base.address, protocol, tvl: pool.tvl,
+        poolAgeHours: hours(pool.poolCreatedAt), tokenAgeHours: hours(base.created_at),
+        organicScore: pool.organicScore, holders: pool.holders, security, observedAt: now,
+        volumeChange: pool.volumeChangePct, uniqueTraders: pool.uniqueTraders,
+        feeTvlPct: pool.tvl > 0 && Number.isFinite(fee) ? fee / pool.tvl * 100 : null,
+        [timeframe === '5m' ? 'volume5' : 'volume1']: Number.isFinite(volume) ? volume : null,
+      });
+    }
+  }
+  if (complete < queries.length) {
+    for (const row of previous.values()) {
+      if (pools.has(row.address) || now - row.observedAt > 3600000) continue;
+      const source = row.protocol ?? 'dlmm';
+      if (queries.some((query, i) => query.protocol === source && results[i].status === 'rejected')) pools.set(row.address, row);
+    }
+  }
+  db.transaction(() => {
+    setMeta(db, 'early_watch', JSON.stringify([...pools.values()]));
+    setMeta(db, 'early_watch_at', now);
+  }).immediate();
 }

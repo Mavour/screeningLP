@@ -1,0 +1,458 @@
+{
+  "address": "dPro1D5wiqnGMH8vMDG23jh35btTHoWdyqXjqkqxe8n",
+  "metadata": {
+    "name": "dlmm_pro",
+    "version": "0.2.0",
+    "spec": "0.1.0",
+    "description": "Created with Anchor"
+  },
+  "instructions": [
+    {
+      "name": "add_liquidity",
+      "discriminator": [
+        181,
+        157,
+        89,
+        67,
+        143,
+        182,
+        52,
+        72
+      ],
+      "accounts": [
+        "pool",
+        "pool_authority",
+        "position",
+        "nft_account",
+        "tick_array_bitmap_extension",
+        "user_token_x",
+        "user_token_y",
+        "reserve_x",
+        "reserve_y",
+        "token_x_mint",
+        "token_y_mint",
+        "signer",
+        "token_x_program",
+        "token_y_program",
+        "event_authority",
+        "program"
+      ]
+    },
+    {
+      "name": "add_liquidity_by_weight",
+      "discriminator": [
+        28,
+        140,
+        238,
+        99,
+        231,
+        162,
+        21,
+        149
+      ],
+      "accounts": [
+        "pool",
+        "pool_authority",
+        "position",
+        "nft_account",
+        "tick_array_bitmap_extension",
+        "user_token_x",
+        "user_token_y",
+        "reserve_x",
+        "reserve_y",
+        "token_x_mint",
+        "token_y_mint",
+        "signer",
+        "token_x_program",
+        "token_y_program",
+        "event_authority",
+        "program"
+      ]
+    },
+    {
+      "name": "add_liquidity_imbalance",
+      "discriminator": [
+        12,
+        68,
+        222,
+        87,
+        138,
+        56,
+        203,
+        54
+      ],
+      "accounts": [
+        "pool",
+        "pool_authority",
+        "position",
+        "nft_account",
+        "tick_array_bitmap_extension",
+        "user_token_x",
+        "user_token_y",
+        "reserve_x",
+        "reserve_y",
+        "token_x_mint",
+        "token_y_mint",
+        "signer",
+        "token_x_program",
+        "token_y_program",
+        "event_authority",
+        "program"
+      ]
+    },
+    {
+      "name": "close_position",
+      "discriminator": [
+        123,
+        134,
+        81,
+        0,
+        49,
+        68,
+        98,
+        98
+      ],
+      "accounts": [
+        "nft_mint",
+        "nft_account",
+        "pool",
+        "position",
+        "pool_authority",
+        "rent_receiver",
+        "owner",
+        "token_program",
+        "event_authority",
+        "program"
+      ]
+    },
+    {
+      "name": "open_position",
+      "discriminator": [
+        135,
+        128,
+        47,
+        77,
+        15,
+        152,
+        240,
+        49
+      ],
+      "accounts": [
+        "pool",
+        "pool_authority",
+        "nft_mint",
+        "nft_account",
+        "position",
+        "owner",
+        "payer",
+        "token_program",
+        "system_program",
+        "associated_token_program",
+        "event_authority",
+        "program"
+      ]
+    },
+    {
+      "name": "remove_liquidity",
+      "discriminator": [
+        80,
+        85,
+        209,
+        72,
+        24,
+        206,
+        177,
+        108
+      ],
+      "accounts": [
+        "pool",
+        "pool_authority",
+        "position",
+        "nft_account",
+        "tick_array_bitmap_extension",
+        "user_token_x",
+        "user_token_y",
+        "reserve_x",
+        "reserve_y",
+        "token_x_mint",
+        "token_y_mint",
+        "signer",
+        "token_x_program",
+        "token_y_program",
+        "memo_program",
+        "event_authority",
+        "program"
+      ]
+    },
+    {
+      "name": "remove_liquidity_by_bps",
+      "discriminator": [
+        218,
+        16,
+        16,
+        235,
+        228,
+        186,
+        196,
+        237
+      ],
+      "accounts": [
+        "pool",
+        "pool_authority",
+        "position",
+        "nft_account",
+        "tick_array_bitmap_extension",
+        "user_token_x",
+        "user_token_y",
+        "reserve_x",
+        "reserve_y",
+        "token_x_mint",
+        "token_y_mint",
+        "signer",
+        "token_x_program",
+        "token_y_program",
+        "memo_program",
+        "event_authority",
+        "program"
+      ]
+    }
+  ],
+  "events": [
+    {
+      "name": "EvtAddLiquidity",
+      "discriminator": [
+        175,
+        242,
+        8,
+        157,
+        30,
+        247,
+        185,
+        169
+      ]
+    },
+    {
+      "name": "EvtClosePosition",
+      "discriminator": [
+        20,
+        145,
+        144,
+        68,
+        143,
+        142,
+        214,
+        178
+      ]
+    },
+    {
+      "name": "EvtOpenPosition",
+      "discriminator": [
+        231,
+        109,
+        233,
+        198,
+        26,
+        153,
+        65,
+        157
+      ]
+    },
+    {
+      "name": "EvtRemoveLiquidity",
+      "discriminator": [
+        87,
+        46,
+        88,
+        98,
+        175,
+        96,
+        34,
+        91
+      ]
+    }
+  ],
+  "types": [
+    {
+      "name": "EvtAddLiquidity",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "pool",
+            "type": "pubkey"
+          },
+          {
+            "name": "owner",
+            "type": "pubkey"
+          },
+          {
+            "name": "position",
+            "type": "pubkey"
+          },
+          {
+            "name": "nft_mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "nft_account",
+            "type": "pubkey"
+          },
+          {
+            "name": "amount_x",
+            "type": "u64"
+          },
+          {
+            "name": "amount_y",
+            "type": "u64"
+          },
+          {
+            "name": "current_sqrt_price",
+            "type": "u128"
+          },
+          {
+            "name": "bitmap",
+            "type": "u64"
+          },
+          {
+            "name": "liquidities",
+            "type": {
+              "vec": "u128"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "EvtClosePosition",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "pool",
+            "type": "pubkey"
+          },
+          {
+            "name": "owner",
+            "type": "pubkey"
+          },
+          {
+            "name": "position",
+            "type": "pubkey"
+          },
+          {
+            "name": "nft_mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "nft_account",
+            "type": "pubkey"
+          }
+        ]
+      }
+    },
+    {
+      "name": "EvtOpenPosition",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "pool",
+            "type": "pubkey"
+          },
+          {
+            "name": "owner",
+            "type": "pubkey"
+          },
+          {
+            "name": "position",
+            "type": "pubkey"
+          },
+          {
+            "name": "nft_mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "nft_account",
+            "type": "pubkey"
+          },
+          {
+            "name": "tick_ranges",
+            "type": {
+              "vec": {
+                "defined": {
+                  "name": "TickRange"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "EvtRemoveLiquidity",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "pool",
+            "type": "pubkey"
+          },
+          {
+            "name": "owner",
+            "type": "pubkey"
+          },
+          {
+            "name": "position",
+            "type": "pubkey"
+          },
+          {
+            "name": "nft_mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "nft_account",
+            "type": "pubkey"
+          },
+          {
+            "name": "amount_x",
+            "type": "u64"
+          },
+          {
+            "name": "amount_y",
+            "type": "u64"
+          },
+          {
+            "name": "current_sqrt_price",
+            "type": "u128"
+          },
+          {
+            "name": "bitmap",
+            "type": "u64"
+          },
+          {
+            "name": "liquidities",
+            "type": {
+              "vec": "u128"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "TickRange",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "tick_lower_id",
+            "type": "i32"
+          },
+          {
+            "name": "tick_upper_id",
+            "type": "i32"
+          }
+        ]
+      }
+    }
+  ]
+}

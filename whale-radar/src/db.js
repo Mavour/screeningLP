@@ -114,6 +114,8 @@ const migrations = [
   `ALTER TABLE public_telegram_delivery ADD COLUMN last_error TEXT;
   CREATE TABLE public_inbox_sources (signature TEXT NOT NULL REFERENCES event_inbox(signature), address TEXT NOT NULL,
     PRIMARY KEY(signature,address));`,
+  `CREATE TABLE web_sessions (digest TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
+  CREATE INDEX web_session_expiry ON web_sessions(expires_at);`,
 ];
 
 const positionFields = [
@@ -204,9 +206,15 @@ export function savePublicPosition(db, row) {
 
 export function savePublicOpening(db, event) {
   db.prepare(`INSERT INTO public_activity_events(signature,position,happened_at,detail) VALUES (?,?,?,?)
-    ON CONFLICT(signature,position) DO UPDATE SET detail=excluded.detail
+    ON CONFLICT(signature,position) DO UPDATE SET detail=json_set(excluded.detail,
+      '$.openingDepositUsd',coalesce(json_extract(excluded.detail,'$.openingDepositUsd'),
+        json_extract(public_activity_events.detail,'$.openingDepositUsd')),
+      '$.removedUsd',coalesce(json_extract(excluded.detail,'$.removedUsd'),json_extract(public_activity_events.detail,'$.removedUsd')),
+      '$.depositUsd',coalesce(json_extract(excluded.detail,'$.depositUsd'),json_extract(public_activity_events.detail,'$.depositUsd')),
+      '$.alertMarket',json(coalesce(json_extract(excluded.detail,'$.alertMarket'),json_extract(public_activity_events.detail,'$.alertMarket'))))
     WHERE json_extract(public_activity_events.detail,'$.openingDepositUsd') IS NULL
-      OR (json_extract(public_activity_events.detail,'$.depositUsd') IS NULL AND json_extract(excluded.detail,'$.depositUsd') IS NOT NULL)`)
+      OR (json_extract(public_activity_events.detail,'$.depositUsd') IS NULL AND json_extract(excluded.detail,'$.depositUsd') IS NOT NULL)
+      OR (json_extract(public_activity_events.detail,'$.alertMarket') IS NULL AND json_extract(excluded.detail,'$.alertMarket') IS NOT NULL)`)
     .run(event.signature, event.position, event.timestamp, JSON.stringify(event));
 }
 

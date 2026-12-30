@@ -264,3 +264,25 @@ meter::-webkit-meter-optimum-value { background: var(--accent); }
 
 [data-live-feed] { overflow-anchor: none; }
 .copy[data-copied="true"] { color: var(--gain); }
+
+.topbar-actions { display: flex; flex: none; align-items: center; gap: 8px; }
+.sign-in { display: grid; place-items: center; min-height: 100dvh; padding: 24px 16px; }
+.sign-in > section { width: min(100%, 416px); padding: 24px; }
+.sign-in img { display: block; margin-bottom: 16px; }
+.sign-in h1 { font-size: 32px; }
+.sign-in p { color: var(--secondary); margin: 8px 0 20px; }
+.sign-in p[role="alert"] { color: var(--loss); }
+.sign-in form, .sign-in form label { display: grid; gap: 8px; }
+.sign-in form { gap: 16px; }
+.sign-in .remember { display: flex; align-items: center; gap: 8px; }
+.sign-in input[type="checkbox"] { width: 16px; height: 16px; margin: 4px; }
+.wallet-actions { display: inline-flex; align-items: center; gap: 4px; }
+.wallet-actions .icon-action { width: 22px; height: 24px; }
+.wallet-actions svg { width: 14px; height: 14px; }
+.early-summary { margin-bottom: 12px; color: var(--secondary); }
+@media (max-width: 480px) {
+  .topbar-actions { gap: 4px; }
+  .topbar-actions button { padding: 4px 8px; }
+  .scope { flex-wrap: wrap; gap: 4px; }
+  .scope time { margin-left: 0; padding: 0; border: 0; flex-basis: 100%; }
+}

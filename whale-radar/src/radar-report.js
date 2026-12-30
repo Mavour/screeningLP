@@ -32,17 +32,20 @@ export function publicHealth(db, now = Date.now()) {
   const earlyState = getMeta(db, 'early_watch_state');
   const earlyAt = metaNumber(db, 'early_watch_at');
   const earlyStale = earlyAt == null || now - earlyAt > 360000;
-  const slowInbox = db.prepare('SELECT 1 FROM event_inbox WHERE done_at IS NULL AND received_at<? LIMIT 1').get(now - 60000);
+  const slowInbox = db.prepare(`SELECT 1 FROM event_inbox WHERE done_at IS NULL AND received_at BETWEEN ? AND ?
+    AND coalesce(last_error,'') NOT IN ('Current position snapshot pending','Meteora has not indexed the transaction amount') LIMIT 1`)
+    .get(now - 10 * 60000, now - 60000);
+  const enrichmentPartial = discoveryStale || marketStale || walletsStale || earlyStale ||
+    [scanState, marketState, walletsState, earlyState].some(state => state !== 'complete');
   const smart = getMeta(db, 'public_smart_lp_health') ?? '';
   const followup = db.prepare('SELECT max(checked_at) AS at FROM smart_lp_evaluations').get().at;
-  const revision = [scanAt, marketAt, walletsAt, getMeta(db, 'public_last_verified_at'), getMeta(db, 'leaderboard_at'), smart, followup, earlyAt, settings.loadConfig().revision, metaNumber(db, 'public_telegram_revision')].join('|');
+  const revision = [scanAt, marketAt, walletsAt, getMeta(db, 'public_last_verified_at'), getMeta(db, 'leaderboard_at'), smart, followup, earlyAt, earlyState, scanState, marketState, walletsState, websocket, queue.pending, queue.unresolved, settings.loadConfig().revision, metaNumber(db, 'public_telegram_revision')].join('|');
   const latestDataAt = Math.max(scanAt ?? 0, marketAt ?? 0, walletsAt ?? 0, metaNumber(db, 'public_last_verified_at') ?? 0) || null;
-  const status = !running ? 'offline' : !scanAt && scanState !== 'failed' ? 'syncing' :
-    websocket !== 'connected' || queue.unresolved > 0 || slowInbox || discoveryStale || marketStale || walletsStale || scanState !== 'complete' || marketState !== 'complete' || walletsState !== 'complete' ||
-    ['partial', 'failed'].includes(marketState) || ['partial', 'failed'].includes(walletsState) ? 'degraded' : 'live';
+  const status = !running ? 'offline' : ['starting','connecting','catching_up'].includes(websocket) ? 'syncing' :
+    websocket !== 'connected' || slowInbox ? 'degraded' : 'live';
   return {
     running, websocket, status, revision, latestDataAt, marketAt, walletsAt, marketState, walletsState,
-    discoveryStale, marketStale, walletsStale, earlyAt, earlyState, earlyStale,
+    discoveryStale, marketStale, walletsStale, earlyAt, earlyState, earlyStale, enrichmentPartial,
     subscribedPools: running ? (metaNumber(db, 'public_stream_pools') ?? 0) : 0,
     snapshotAt: metaNumber(db, 'public_snapshot_at'), scanStartedAt: metaNumber(db, 'public_scan_started_at'),
     scanCompletedAt: metaNumber(db, 'public_scan_completed_at'), scanState,

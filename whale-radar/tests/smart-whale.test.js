@@ -115,11 +115,11 @@ it('uses the non-quote mint and keeps discovery windows separated while applying
   const db = openDb(':memory:');
   try {
     const calls = [];
-    await refreshEarlyWatch({ db }, Date.now(), async ({ timeframe }) => {
+    await refreshEarlyWatch({ db }, Date.now(), async ({ timeframe, filterBy }) => {
       calls.push(timeframe);
-      return { data: timeframe === '5m' ? [raw] : [] };
+      return { data: timeframe === '5m' && filterBy.startsWith('pool_type=dlmm &&') ? [raw] : [] };
     });
-    expect(calls.sort()).toEqual(['1h', '5m']);
+    expect(calls.sort()).toEqual(['1h', '1h', '5m', '5m']);
     const [event] = JSON.parse(getMeta(db, 'early_watch'));
     expect(earlyAssessment(event, filters.earlyDefaults)).toMatchObject({
       baseline: true, early: true, momentum: true, security: 'UNKNOWN', confluenceReady: false,
@@ -314,4 +314,31 @@ it('protects Favorites and keeps existing wallet history after removing a favori
     await app.close();
     db.close();
   }
+});
+
+it('retains a chain opening through failed pool enrichment and delivers the same unknown-tier deposit', async () => {
+  const db = openDb(':memory:');
+  const now = Date.now();
+  const provider = mockProviders(now);
+  provider.positionAdds = async () => [{ eventType: 'add', signature: mockSignature, positionAddress: mockPosition,
+    poolAddress: mockPool, userAddress: mockWallet, ixIndex: 0, totalUsd: 2400 }];
+  provider.openPoolPositions = async () => { throw Error('Pool portfolio unavailable'); };
+  provider.marketPool = async () => { throw Error('Market unavailable'); };
+  const settings = filters.loadConfig();
+  vi.spyOn(filters, 'load').mockReturnValue({ ...settings.filters,
+    UNKNOWN: { enabled: true, enabledAt: 0, minDepositUsd: 500 } });
+  const send = vi.fn().mockResolvedValue(new Response('{"ok":true}'));
+  vi.stubGlobal('fetch', send);
+  try {
+    setMeta(db, 'public_telegram_since', now - 10000);
+    const deliver = publicTelegramDelivery(db, log, { RADAR_PUBLIC_TELEGRAM: '1', TELEGRAM_BOT_TOKEN: 'fake', RADAR_CHAT_ID: '42' });
+    enqueue(db, [mockSignature], now, mockPool);
+    await processPublicInbox({ db, providers: provider, logger: log }, [mockPool]);
+    const [opening] = feedEvents(db).events;
+    expect(opening).toMatchObject({ kind: 'opened', tier: 'UNKNOWN', value: 2400, ready: true });
+    await deliver();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(send.mock.calls[0][1].body).text).toContain('Deposit pembukaan  US$2,400');
+    expect(feedEvents(db).events[0]).toMatchObject({ value: 2400, status: 'sent' });
+  } finally { db.close(); }
 });
