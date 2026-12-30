@@ -1,4 +1,5 @@
 const { createClient } = require("../lib/http");
+const { pickBaseToken } = require("../lib/format");
 const logger = require("../lib/logger");
 
 function client() {
@@ -33,9 +34,10 @@ async function fetchDiscoveryPage({
 
 async function fetchDiscoveryPools(config) {
   const maxPages = Number(process.env.DISCOVERY_MAX_PAGES || 2);
+  const timeframe = config.discoveryTimeframe || "24h";
   const filterParts = [
     "is_blacklisted=false",
-    config.minVolume24hUsd > 0 ? `volume>=${config.minVolume24hUsd}` : null,
+    timeframe === "24h" && config.minVolume24hUsd > 0 ? `volume>=${config.minVolume24hUsd}` : null,
     config.minTvlUsd > 0 ? `tvl>=${config.minTvlUsd}` : null,
   ].filter(Boolean);
 
@@ -51,7 +53,7 @@ async function fetchDiscoveryPools(config) {
       filterBy: filterParts.join(" && "),
     });
     const rows = Array.isArray(res?.data) ? res.data : [];
-    all.push(...rows);
+    all.push(...rows.map(row => ({ ...row, discoveryTimeframe: timeframe })));
     logger.info(`meteora discovery page ${page + 1}`, {
       got: rows.length,
       total: res?.total,
@@ -64,6 +66,8 @@ async function fetchDiscoveryPools(config) {
 }
 
 function normalizePool(raw) {
+  const token = pickBaseToken(raw.token_x, raw.token_y);
+  const timeframe = raw.discoveryTimeframe ?? "24h";
   return {
     poolAddress: raw.pool_address,
     name: raw.name,
@@ -75,10 +79,10 @@ function normalizePool(raw) {
     tokenY: raw.token_y,
     tvl: num(raw.tvl),
     activeTvl: num(raw.active_tvl),
-    volume24h: num(raw.volume),
+    volume24h: timeframe === "24h" ? num(raw.volume) : null,
     volumeChangePct: num(raw.volume_change_pct),
-    fees24h: num(raw.fee),
-    feeTvlRatio: num(raw.fee_tvl_ratio),
+    fees24h: timeframe === "24h" ? num(raw.fee) : null,
+    feeTvlRatio: timeframe === "24h" ? num(raw.fee_tvl_ratio) : null,
     feeActiveTvlRatio: num(raw.fee_active_tvl_ratio),
     volumeTvlRatio: num(raw.volume_tvl_ratio),
     swapCount: num(raw.swap_count),
@@ -87,8 +91,8 @@ function normalizePool(raw) {
     uniqueTraders: num(raw.unique_traders),
     netDeposits: num(raw.net_deposits),
     holders: num(raw.base_token_holders),
-    top10HolderPct: num(raw.token_x?.top_holders_pct),
-    devBalancePct: num(raw.token_x?.dev_balance_pct),
+    top10HolderPct: num(token?.top_holders_pct),
+    devBalancePct: num(token?.dev_balance_pct),
     volatility: num(raw.volatility),
     dynamicFeePct: num(raw.dynamic_fee_pct),
     permanentLockPct: num(raw.permanent_lock_liquidity_pct),
@@ -98,12 +102,13 @@ function normalizePool(raw) {
     binStep: raw.dlmm_params?.bin_step,
     collectFeeMode: raw.dlmm_params?.collect_fee_mode,
     poolPrice: num(raw.pool_price),
-    organicScore: num(raw.token_x?.organic_score),
+    organicScore: num(token?.organic_score),
     raw,
   };
 }
 
 function num(v) {
+  if (v == null || v === "" || typeof v === "boolean") return null;
   const n = Number(v);
   return Number.isFinite(n) ? n : null;
 }

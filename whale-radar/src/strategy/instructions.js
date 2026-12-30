@@ -73,7 +73,7 @@ function scope(tx) {
   });
 }
 
-function transfers(children, accounts) {
+function transfers(children, accounts, removing) {
   const pairs = [[accounts.user_token_x, accounts.reserve_x, accounts.token_x_mint],
     [accounts.user_token_y, accounts.reserve_y, accounts.token_y_mint],
     [accounts.user_token, accounts.reserve, accounts.token_mint]];
@@ -81,7 +81,7 @@ function transfers(children, accounts) {
   for (const ix of children) {
     if (!tokenPrograms.has(ix.program) || !['transfer', 'transferChecked', 'transferCheckedWithFee'].includes(ix.parsed?.type)) continue;
     const info = ix.parsed.info;
-    const pair = pairs.find(([source, dest, mint]) => source && dest && mint && info.source === source && info.destination === dest);
+    const pair = pairs.find(([source, dest, mint]) => source && dest && mint && info.source === (removing ? dest : source) && info.destination === (removing ? source : dest));
     if (!pair) continue;
     const mint = pair[2];
     if (info.mint && info.mint !== mint) continue;
@@ -109,7 +109,7 @@ function openingActiveBins(scoped) {
   return bins;
 }
 
-export function parsePositions(tx) {
+export function parsePositions(tx, includeRemovals = false) {
   if (!tx?.meta || tx.meta.err || !Array.isArray(tx.transaction?.message?.instructions)) return [];
   const scoped = scope(tx);
   const instructions = scoped.map(row => ({ ...row, decoded: decodeInstruction(row.instruction) })).filter(row => row.decoded);
@@ -121,19 +121,21 @@ export function parsePositions(tx) {
   const groups = new Map();
   for (const { decoded, children } of instructions) {
     const a = decoded.accounts;
-    if (!decoded.name.startsWith('add_liquidity') || !a.position || !a.lb_pair) continue;
+    const removing = /^remove_(?:all_)?liquidity/.test(decoded.name);
+    if ((!decoded.name.startsWith('add_liquidity') && !(includeRemovals && removing)) || !a.position || !a.lb_pair) continue;
+    const key = a.position + (removing ? ':remove' : ':add');
     const open = initial.get(a.position);
-    const row = groups.get(a.position) ?? {
+    const row = groups.get(key) ?? {
       position: a.position, pool: a.lb_pair, owner: open?.accounts.owner, sender: a.sender,
-      kind: open ? 'opened' : 'added', lower: open?.lower ?? decoded.lower, upper: open?.upper ?? decoded.upper,
+      kind: removing ? 'removed' : open ? 'opened' : 'added', lower: open?.lower ?? decoded.lower, upper: open?.upper ?? decoded.upper,
       activeBin: activeBins.get(a.lb_pair + ':' + a.position) ?? null,
       label: null, amounts: new Map(), decimals,
     };
     row.label = mergeLabels(row.label, decoded.label);
-    for (const [mint, amount] of transfers(children, a)) {
+    for (const [mint, amount] of transfers(children, a, removing)) {
       if (amount > 0n) row.amounts.set(mint, (row.amounts.get(mint) ?? 0n) + amount);
     }
-    groups.set(a.position, row);
+    groups.set(key, row);
   }
   return [...groups.values()];
 }
@@ -170,4 +172,24 @@ export function closurePositions(tx) {
   return [...new Set(scope(tx).map(row => decodeInstruction(row.instruction))
     .filter(row => row?.name.startsWith('close_position') && row.accounts.position)
     .map(row => row.accounts.position))];
+}
+
+export function closureEvents(tx) {
+  if (!tx?.meta || tx.meta.err || !Array.isArray(tx.transaction?.message?.instructions)) return [];
+  const scoped = scope(tx);
+  const closures = new Map(scoped.map(row => decodeInstruction(row.instruction))
+    .filter(row => row?.name.startsWith('close_position') && row.accounts.position)
+    .map(row => [row.accounts.position, { position: row.accounts.position, pool: row.accounts.lb_pair }]));
+  for (const { instruction } of scoped) {
+    if (instruction.programId !== PROGRAM || instruction.accounts?.length !== 1 || typeof instruction.data !== 'string') continue;
+    try {
+      const bytes = Buffer.from(bs58.decode(instruction.data));
+      if (!bytes.subarray(0, eventCpiTag.length).equals(eventCpiTag)) continue;
+      const event = eventCoder.decode(bytes.subarray(eventCpiTag.length).toString('base64'));
+      if (event?.name !== 'PositionClose') continue;
+      const position = event.data.position.toBase58();
+      if (closures.has(position)) closures.get(position).owner = event.data.owner.toBase58();
+    } catch { /* Ignore undecodable event data. */ }
+  }
+  return [...closures.values()];
 }

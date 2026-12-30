@@ -6,10 +6,15 @@ import { savePosition, scheduleWallet, snapshot, watchlist } from '../db.js';
 import { telegramMessages } from '../notify/telegram.js';
 import { smartLpStatus } from '../discovery/smart-lp.js';
 
-export function enqueue(db, signatures, now = Date.now()) {
+export function enqueue(db, signatures, now = Date.now(), source = null) {
   const insert = db.prepare('INSERT OR IGNORE INTO event_inbox(signature,received_at,available_at) VALUES (?,?,?)');
-  return db.transaction(() => signatures.reduce((n, signature) =>
-    n + (isSignature(signature) ? insert.run(signature, now, now).changes : 0), 0)).immediate();
+  const attribute = source && db.prepare('INSERT OR IGNORE INTO public_inbox_sources VALUES (?,?)');
+  return db.transaction(() => signatures.reduce((n, signature) => {
+    if (!isSignature(signature)) return n;
+    const inserted = insert.run(signature, now, now).changes;
+    if (attribute) attribute.run(signature, source);
+    return n + inserted;
+  }, 0)).immediate();
 }
 
 export function webhookSignatures(body) {

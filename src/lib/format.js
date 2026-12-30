@@ -56,6 +56,7 @@ function fmtNum(n, digits = 0) {
 
 function riskBadge(category) {
   if (category === "LOW") return "🟢 LOW";
+  if (category === "UNKNOWN") return "⚪ UNKNOWN";
   if (category === "HIGH") return "🔴 HIGH";
   return "🟡 MEDIUM";
 }

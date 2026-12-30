@@ -5,6 +5,7 @@ const logger = require("./lib/logger");
 const telegram = require("./services/telegram.service");
 const { startBot } = require("./bot");
 const { runScan } = require("./scanner");
+const seenPools = require("./state/seenPools.store");
 const lastScan = require("./state/lastScan.store");
 const rpc = require("./lib/rpc");
 const userConfig = require("./state/userConfig.store");
@@ -42,13 +43,17 @@ async function startDashboardApi() {
   }
 }
 
+let cycling = false;
 async function cycle() {
+  if (cycling) return;
+  cycling = true;
   try {
     const result = await runScan({ alert: true });
     if (result.paused) return;
     for (const item of result.freshAlerts || []) {
       try {
-        await telegram.send(null, telegram.formatAlert(item));
+        const sent = await telegram.send(null, telegram.formatAlert(item));
+        if (sent?.message_id) seenPools.mark(item.token.poolAddress, { symbol: item.token.symbol, score: item.verdict.score });
       } catch (err) {
         logger.error("alert send failed", { err: err.message, pool: item.token?.poolAddress });
       }
@@ -60,6 +65,8 @@ async function cycle() {
     } catch {
       /* ignore */
     }
+  } finally {
+    cycling = false;
   }
 }
 

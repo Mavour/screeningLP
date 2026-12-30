@@ -21,30 +21,31 @@ function buildToken(rawPool, paprika, rug, dex, gmgnInfo, kol) {
   const mint = base?.address;
 
   const tokenAgeMeteora = ageMinutes(base?.created_at);
-  const tokenAgePaprika = parseIsoAgeMinutes(paprika?.tokenCreatedAt || paprika?.createdAt);
+  const tokenAgePaprika = parseIsoAgeMinutes(paprika?.tokenCreatedAt);
   const tokenAgeMinutes = tokenAgeMeteora ?? tokenAgePaprika;
-  const poolAgeMinutes = ageMinutes(pool.poolCreatedAt) ?? parseIsoAgeMinutes(paprika?.createdAt);
+  const poolAgeMinutes = ageMinutes(pool.poolCreatedAt) ?? (paprika?.source === "pool" ? parseIsoAgeMinutes(paprika.createdAt) : null);
 
-  const volumes = {
-    "5m": paprika?.volumes?.["5m"] ?? null,
-    "1h": paprika?.volumes?.["1h"] ?? null,
-    "6h": paprika?.volumes?.["6h"] ?? null,
-    "24h": paprika?.volumes?.["24h"] ?? pool.volume24h,
-  };
+  const volumes = Object.fromEntries(["5m", "1h", "6h", "24h"].map(window => [
+    window, (rawPool.discoveryTimeframe ?? "24h") === window && rawPool.volume != null
+      ? Number(rawPool.volume) : paprika?.source === "pool" ? paprika.volumes?.[window] ?? null : null,
+  ]));
+  const authority = (flag, indexed) => flag === true || Boolean(indexed) ? true :
+    flag === false || indexed === null ? false : null;
 
   const tvlLiqRatio =
     paprika?.liquidityUsd > 0 && pool.tvl != null ? pool.tvl / paprika.liquidityUsd : null;
 
   return {
     ...pool,
+    volume24h: volumes["24h"],
     mint,
     symbol: base?.symbol || pool.name,
     tokenName: base?.name || pool.name,
     quoteSymbol: quote?.symbol || "",
     priceUsd: dex?.priceUsd > 0 ? dex.priceUsd : paprika?.source === "token" && paprika.lastPriceUsd > 0 ? paprika.lastPriceUsd : null,
     fdvUsd: dex?.fdvUsd > 0 ? dex.fdvUsd : null,
-    hasMintAuthority: !!base?.has_mint_authority,
-    hasFreezeAuthority: !!base?.has_freeze_authority,
+    hasMintAuthority: authority(base?.has_mint_authority, rug?.mintAuthority),
+    hasFreezeAuthority: authority(base?.has_freeze_authority, rug?.freezeAuthority),
     tokenAgeMinutes,
     poolAgeMinutes,
     volumes,
@@ -141,7 +142,6 @@ async function scanCycle({ alert = true, force = false } = {}) {
     recommended.push(item);
     if (alert && !seenPools.has(token.poolAddress)) {
       freshAlerts.push(item);
-      seenPools.mark(token.poolAddress, { symbol: token.symbol, score: verdict.score });
     }
   }
 
@@ -185,9 +185,9 @@ function compactResult({ token, verdict }) {
     activeTvl: token.activeTvl,
     volumes: token.volumes,
     volume24h: token.volume24h,
-    volume24hKnown: token.raw?.volume != null,
+    volume24hKnown: token.volume24h != null,
     fees24h: token.fees24h,
-    fees24hKnown: token.raw?.fee != null,
+    fees24hKnown: token.fees24h != null,
     feeTvlRatio: token.feeTvlRatio,
     totalLps: token.totalLps,
     uniqueLps: token.uniqueLps,
@@ -210,7 +210,15 @@ function compactResult({ token, verdict }) {
   };
 }
 
-async function runScan(options = {}) {
+let activeScan;
+
+function runScan(options = {}) {
+  if (activeScan) return activeScan.then(result => ({ ...result, freshAlerts: [] }));
+  activeScan = executeScan(options).finally(() => { activeScan = null; });
+  return activeScan;
+}
+
+async function executeScan(options) {
   runtime.scanStarted();
   try {
     return await scanCycle(options);

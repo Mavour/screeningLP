@@ -211,7 +211,7 @@ describe('realtime', () => {
     const ctx = fixture();
     setMeta(ctx.db, 'public_snapshot_at', ctx.now - 1000);
     setMeta(ctx.db, 'public_watch_pools', JSON.stringify([mockPool]));
-    ctx.providers.signatures = async () => [{ signature: mockSignature }];
+    ctx.providers.signatures = async (_pool, { before }) => before ? [] : [{ signature: mockSignature }];
     expect(await pollPublicPools(ctx, [mockPool])).toBe(1);
     await pollPublicPools(ctx, [mockPool]);
     const eventTime = Math.floor(ctx.now / 1000) * 1000;
@@ -227,7 +227,7 @@ describe('realtime', () => {
     ctx.providers.positionAdds = async () => [{ eventType: 'add', signature: mockSignature, positionAddress: mockPosition,
       poolAddress: mockPool, userAddress: mockWallet, ixIndex: 1, totalUsd: '2500' }];
     await processPublicInbox(ctx);
-    expect(publicActivity(ctx.db)).toEqual([]);
+    expect(publicActivity(ctx.db)).toEqual([expect.objectContaining({ openingDepositUsd: 2500, depositUsd: null })]);
     expect(ctx.db.prepare('SELECT attempts FROM event_inbox').get().attempts).toBe(1);
     indexedAt = eventTime;
     ctx.db.exec('UPDATE event_inbox SET available_at=0');
@@ -401,14 +401,24 @@ describe('dashboard and intelligence', () => {
     expect(saved.statusCode).toBe(303);
     expect(hasPendingSmartLpFavorites(ctx.db)).toBe(true);
     const dashboard = async () => (await app.inject({ url: '/web/leaderboard', headers })).body;
-    expect(await dashboard()).toContain('Queued for evaluation');
+    const waiting = await dashboard();
+    expect(waiting).toContain('Queued for evaluation');
+    expect(waiting).toContain('Waiting for the first Smart LP scan.');
+    setMeta(ctx.db, 'public_smart_lp_health', JSON.stringify({ state: 'running', measured: 23, candidates: 59,
+      incomplete: 2, eligible: null, windowDays: 30, minClosed: 20 }));
+    const running = await dashboard();
+    expect(running).toContain('23 / 59 wallets measured · 2 incomplete · scan running');
+    expect(running).toContain('Smart LP scan in progress. Rankings appear when the scan finishes.');
+    expect(running).not.toContain('No records found.');
     setMeta(ctx.db, 'public_sample_owners', JSON.stringify([mockPool]));
     const closedPositions = ctx.providers.closedPositions;
     ctx.providers.closedPositions = vi.fn(async () => []);
     await discoverPublicSmartLp(ctx, ctx.now);
     expect(ctx.providers.closedPositions).toHaveBeenCalledExactlyOnceWith(mockWallet, ctx.now - ctx.settings.windowDays * DAY);
     expect(hasPendingSmartLpFavorites(ctx.db)).toBe(false);
-    expect(await dashboard()).toContain('Ranking criteria not met');
+    const complete = await dashboard();
+    expect(complete).toContain('Ranking criteria not met');
+    expect(complete).toContain('No wallets met the Smart LP ranking criteria.');
     expect(leaderboard(ctx.db)).toHaveLength(0);
     ctx.providers.closedPositions = closedPositions;
     await discoverPublicSmartLp(ctx, ctx.now);
@@ -556,9 +566,9 @@ describe('dashboard and intelligence', () => {
     cleanups.push(() => app.close());
     const response = await app.inject({ url: '/web/alerts', headers: { authorization: 'Basic ' + Buffer.from('mock:private').toString('base64') } });
     expect(response.statusCode).toBe(200);
-    for (const tier of ['DEGEN', 'SEMI', 'SAVE']) expect(response.body).toContain('<h2>' + tier + '</h2>');
+    for (const tier of ['DEGEN', 'SEMI', 'SAVE']) expect(response.body).toContain('<option value="' + tier + '">');
     expect(response.body).toContain('TOKEN <span class="badge">SEMI</span> $15M');
-    expect(response.body.match(/<table>/g)).toHaveLength(1);
+    expect(response.body.match(/<article class="feed-card/g)).toHaveLength(2);
   });
 
   it('shows one empty state instead of opening tables when no deposits qualify', async () => {
@@ -568,8 +578,7 @@ describe('dashboard and intelligence', () => {
     cleanups.push(() => app.close());
     const response = await app.inject({ url: '/web/alerts', headers: { authorization: 'Basic ' + Buffer.from('mock:private').toString('base64') } });
     expect(response.statusCode).toBe(200);
-    expect(response.body).toContain('at least US$2,000 in one transaction');
-    expect(response.body).toContain('No qualifying openings have been verified yet.');
+    expect(response.body).toContain('No verified activity matches these filters.');
     expect(response.body).not.toContain('<table>');
   });
 
@@ -797,7 +806,7 @@ describe('dashboard and intelligence', () => {
     const result = await app.inject({ url, headers: { authorization: 'Bearer test-key' } });
     expect(result.statusCode).toBe(200);
     const body = result.json();
-    expect(body).toMatchObject({ agentId: 'alert', status: 'ok', metrics: { candidates: [] }, events: [] });
+    expect(body).toMatchObject({ agentId: 'alert', status: 'warn', metrics: { candidates: [] }, events: [] });
     const radar = body.metrics.whaleRadar;
     expect(radar.totals).toMatchObject({ wallets: 1, pools: 1, depositUsd: 2250 });
     expect(radar.openings[0]).toMatchObject({ verification: 'observed_whale', walletDepositUsd: 2250, openingDepositUsd: 2100,
@@ -821,6 +830,10 @@ describe('dashboard and intelligence', () => {
     const initial = (await app.inject({ url: '/web/public-status', headers })).json();
     setMeta(ctx.db, 'public_scan_completed_at', ctx.now);
     setMeta(ctx.db, 'public_market_at', ctx.now);
+    expect((await app.inject({ url: '/web/public-status', headers })).json().status).toBe('degraded');
+    for (const key of ['early_watch_state', 'public_scan_state', 'public_market_state', 'public_wallets_state']) setMeta(ctx.db, key, 'complete');
+    setMeta(ctx.db, 'early_watch_at', ctx.now);
+    setMeta(ctx.db, 'public_wallets_at', ctx.now);
     const live = (await app.inject({ url: '/web/public-status', headers })).json();
     expect(live.status).toBe('live');
     expect(live.revision).not.toBe(initial.revision);

@@ -1,5 +1,5 @@
 import { pathToFileURL } from 'node:url';
-import radarAlertFilters from '../../../src/state/radarAlertFilters.store.js';
+import { feedEvents } from '../feed.js';
 import { SOL, PUBLIC_OPENING_MIN_USD, config } from '../config.js';
 import { http } from '../clients/http.js';
 import { getMeta, openDb, setMeta } from '../db.js';
@@ -27,13 +27,20 @@ export function publicTelegramMessage(event, report, dashboardUrl = '') {
   const time = event.at ? new Intl.DateTimeFormat('id-ID', { dateStyle: 'medium', timeStyle: 'medium',
     timeZone: 'Asia/Makassar' }).format(new Date(event.at)) + ' WITA' : '–';
   const { pool, alertMarket } = event;
+  const kind = event.kind ?? 'opened';
+  const title = { opened: 'Posisi baru', added: 'Tambah likuiditas', removed: 'Tarik likuiditas', closed: 'Tutup posisi' }[kind];
   const text = [
-    '🐋 Whale Radar · Posisi baru' + (alertMarket ? ' · ' + alertMarket.tier : ''), clean(pool.pair) + ' · Observed whale', '',
+    '🐋 Whale Radar · ' + title + (alertMarket ? ' · ' + alertMarket.tier : ''), clean(pool.pair) + ' · ' + (event.quality ?? 'Observed whale'), '',
     ...(alertMarket ? ['Koin LP  ' + clean(alertMarket.symbol || alertMarket.mint) +
       (alertMarket.isMajor ? ' · Aset mayor' : '')] : []),
     'Market cap  ' + usd(alertMarket?.marketCapUsd),
-    'Deposit pembukaan  ' + usd(event.openingDepositUsd),
-    'Minimum  ' + usd(PUBLIC_OPENING_MIN_USD) + ' per posisi dalam satu transaksi',
+    ...(kind === 'opened' || kind === 'added' ? [
+      (kind === 'opened' ? 'Deposit pembukaan  ' : 'Deposit tambahan  ') + usd(event.openingDepositUsd),
+      'Minimum  ' + usd(event.minimum ?? PUBLIC_OPENING_MIN_USD) + ' per posisi dalam satu transaksi',
+    ] : []),
+    ...(event.removedUsd != null ? ['Likuiditas ditarik  ' + usd(event.removedUsd)] : []),
+    ...(event.closed && kind !== 'closed' ? ['Posisi ditutup dalam transaksi ini'] : []),
+    ...(event.confluence ? ['Prioritas  Confluence'] : []),
     'Wallet  ' + clean(event.wallet), 'Strategi  ' + clean(event.strategy),
     'Sisi deposit  ' + (depositSides[event.depositSide] ?? '–'), 'Range pembukaan  ' + openingRange(event),
     'Waktu transaksi  ' + time,
@@ -81,42 +88,34 @@ export function publicTelegramDelivery(db, logger, env = process.env, signal) {
   setMeta(db, key, since);
   setMeta(db, 'public_telegram_state', 'enabled');
   const send = http('public telegram', { rpm: 20, timeout: 8000, retries: 0, signal });
-  const update = db.prepare(`INSERT INTO public_telegram_delivery(signature,position,sent_at,attempts,retry_at) VALUES (?,?,?,?,?)
-    ON CONFLICT(signature,position) DO UPDATE SET sent_at=excluded.sent_at,attempts=excluded.attempts,retry_at=excluded.retry_at`);
+  const update = db.prepare(`INSERT INTO public_telegram_delivery(signature,position,sent_at,attempts,retry_at,last_error)
+    VALUES (?,?,?,?,?,?) ON CONFLICT(signature,position) DO UPDATE SET sent_at=excluded.sent_at,
+      attempts=excluded.attempts,retry_at=excluded.retry_at,last_error=excluded.last_error
+    WHERE public_telegram_delivery.sent_at IS NULL`);
+  let running = false;
   return async () => {
-    const filters = radarAlertFilters.load();
-    if (Object.values(filters).every(filter => !filter.enabled)) return;
-    const rows = db.prepare(`WITH eligible AS (
-      SELECT e.signature,e.position,e.happened_at FROM public_activity_events e
-      JOIN wallets w ON w.address=json_extract(e.detail,'$.wallet') AND w.is_blacklisted=0
-      WHERE json_extract(e.detail,'$.openingDepositUsd')>=?
-      ORDER BY e.happened_at DESC LIMIT 200
-    )
-    SELECT e.signature,e.position,e.happened_at,coalesce(d.attempts,0) AS attempts
-    FROM eligible e LEFT JOIN public_telegram_delivery d USING(signature,position)
-    WHERE e.happened_at>=? AND d.sent_at IS NULL AND coalesce(d.retry_at,0)<=?
-    ORDER BY e.happened_at`).all(PUBLIC_OPENING_MIN_USD, since, Date.now());
-    if (!rows.length) return;
-    const report = radarReport(db);
-    const current = new Map(report.openings.map(event => [event.id, event]));
-    let attempted = 0;
-    for (const row of rows) {
-      const event = current.get(row.signature + ':' + row.position);
-      const filter = filters[event?.alertMarket?.tier];
-      if (!filter?.enabled || row.happened_at < filter.enabledAt) continue;
-      if (attempted === 3) break;
-      attempted++;
-      try {
-        const response = await send('https://api.telegram.org/bot' + settings.telegramToken + '/sendMessage', {
-          method: 'POST', body: { chat_id: settings.chatId, ...publicTelegramMessage(event, report, settings.publicUrl) }, retry: false,
-        });
-        if (response.ok !== true) throw new Error('Telegram did not confirm delivery');
-        update.run(row.signature, row.position, Date.now(), row.attempts, 0);
-      } catch (error) {
-        update.run(row.signature, row.position, null, row.attempts + 1,
-          Date.now() + Math.min(300000, 2000 * 2 ** Math.min(row.attempts, 8)));
-        logger.warn({ reason: error.message }, 'Public Telegram delivery deferred');
+    if (running) return;
+    running = true;
+    try {
+      const report = { source: 'Solana RPC + Meteora DLMM Data API' };
+      const rows = feedEvents(db, { delivery: true }).events.filter(event => event.ready)
+        .sort((a, b) => Number(b.confluence) - Number(a.confluence)).slice(0, 3);
+      for (const event of rows) {
+        try {
+          const response = await send('https://api.telegram.org/bot' + settings.telegramToken + '/sendMessage', {
+            method: 'POST', body: { chat_id: settings.chatId, ...publicTelegramMessage(event, report, settings.publicUrl) }, retry: false,
+          });
+          if (response.ok !== true) throw new Error('Telegram did not confirm delivery');
+          update.run(event.signature, event.position, Date.now(), event.attempts, 0, null);
+        } catch (error) {
+          update.run(event.signature, event.position, null, event.attempts + 1,
+            Date.now() + Math.min(300000, 2000 * 2 ** Math.min(event.attempts, 8)), 'Telegram retry scheduled');
+          logger.warn({ reason: error.message }, 'Public Telegram delivery deferred');
+        }
+        setMeta(db, 'public_telegram_revision', Date.now());
       }
+    } finally {
+      running = false;
     }
   };
 }

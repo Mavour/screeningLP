@@ -50,7 +50,10 @@ function computeRiskScore(token) {
   }
 
   score = Math.max(0, Math.min(100, Math.round(score)));
-  const category = score < 35 ? "LOW" : score < 65 ? "MEDIUM" : "HIGH";
+  const incomplete = token.hasMintAuthority == null || token.hasFreezeAuthority == null ||
+    token.top10HolderPct == null || token.devBalancePct == null || token.rugcheck?.scoreNormalised == null;
+  if (incomplete) warnings.push("Security evidence incomplete");
+  const category = score >= 65 ? "HIGH" : incomplete ? "UNKNOWN" : score < 35 ? "LOW" : "MEDIUM";
   return { score, category, warnings };
 }
 

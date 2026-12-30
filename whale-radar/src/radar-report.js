@@ -1,3 +1,4 @@
+import settings from '../../src/state/radarAlertFilters.store.js';
 import { PUBLIC_OPENING_MIN_USD, SOL, WHALE_DEPOSIT_USD } from './config.js';
 import { getMeta, latestPools, publicActivity } from './db.js';
 import { whalePools } from './intel/pools.js';
@@ -16,7 +17,7 @@ export function publicHealth(db, now = Date.now()) {
   const running = heartbeat != null && now - heartbeat < 45000;
   const queue = db.prepare(`SELECT count(CASE WHEN done_at IS NULL THEN 1 END) AS pending,
     count(CASE WHEN done_at IS NOT NULL AND last_error IS NULL THEN 1 END) AS processed,
-    count(CASE WHEN done_at IS NOT NULL AND last_error IS NOT NULL THEN 1 END) AS unresolved FROM event_inbox`).get();
+    count(CASE WHEN last_error IS NOT NULL THEN 1 END) AS unresolved FROM event_inbox`).get();
   const scanAt = metaNumber(db, 'public_scan_completed_at') ?? metaNumber(db, 'public_snapshot_at');
   const marketAt = metaNumber(db, 'public_market_at');
   const walletsAt = metaNumber(db, 'public_wallets_at');
@@ -27,17 +28,21 @@ export function publicHealth(db, now = Date.now()) {
   const scanInterval = metaNumber(db, 'public_discovery_interval_ms') ?? 900000;
   const discoveryStale = !scanAt || now - scanAt > 3 * scanInterval;
   const marketStale = !marketAt || now - marketAt > 360000;
-  const walletsStale = walletsAt != null && now - walletsAt > 600000;
+  const walletsStale = walletsAt == null || now - walletsAt > 600000;
+  const earlyState = getMeta(db, 'early_watch_state');
+  const earlyAt = metaNumber(db, 'early_watch_at');
+  const earlyStale = earlyAt == null || now - earlyAt > 360000;
+  const slowInbox = db.prepare('SELECT 1 FROM event_inbox WHERE done_at IS NULL AND received_at<? LIMIT 1').get(now - 60000);
   const smart = getMeta(db, 'public_smart_lp_health') ?? '';
   const followup = db.prepare('SELECT max(checked_at) AS at FROM smart_lp_evaluations').get().at;
-  const revision = [scanAt, marketAt, walletsAt, getMeta(db, 'public_last_verified_at'), getMeta(db, 'leaderboard_at'), smart, followup].join('|');
+  const revision = [scanAt, marketAt, walletsAt, getMeta(db, 'public_last_verified_at'), getMeta(db, 'leaderboard_at'), smart, followup, earlyAt, settings.loadConfig().revision, metaNumber(db, 'public_telegram_revision')].join('|');
   const latestDataAt = Math.max(scanAt ?? 0, marketAt ?? 0, walletsAt ?? 0, metaNumber(db, 'public_last_verified_at') ?? 0) || null;
   const status = !running ? 'offline' : !scanAt && scanState !== 'failed' ? 'syncing' :
-    websocket !== 'connected' || discoveryStale || marketStale || walletsStale || scanState === 'failed' ||
+    websocket !== 'connected' || earlyState !== 'complete' || earlyStale || queue.unresolved > 0 || slowInbox || discoveryStale || marketStale || walletsStale || scanState !== 'complete' || marketState !== 'complete' || walletsState !== 'complete' ||
     ['partial', 'failed'].includes(marketState) || ['partial', 'failed'].includes(walletsState) ? 'degraded' : 'live';
   return {
     running, websocket, status, revision, latestDataAt, marketAt, walletsAt, marketState, walletsState,
-    discoveryStale, marketStale, walletsStale,
+    discoveryStale, marketStale, walletsStale, earlyAt, earlyState, earlyStale,
     subscribedPools: running ? (metaNumber(db, 'public_stream_pools') ?? 0) : 0,
     snapshotAt: metaNumber(db, 'public_snapshot_at'), scanStartedAt: metaNumber(db, 'public_scan_started_at'),
     scanCompletedAt: metaNumber(db, 'public_scan_completed_at'), scanState,

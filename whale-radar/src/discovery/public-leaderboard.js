@@ -1,3 +1,4 @@
+import { earlyPools } from '../early-watch.js';
 import { DAY } from '../config.js';
 import { http, parallel, url } from '../clients/http.js';
 import { createProviders } from '../clients/providers.js';
@@ -83,7 +84,11 @@ export async function discoverPublicSmartLp({ db, settings, providers, logger, s
   const profileSeeds = db.prepare(`SELECT address FROM wallets WHERE current_rank IS NOT NULL
     UNION SELECT wallet AS address FROM whale_deposits`).all().map(row => row.address);
   const blocked = new Set(db.prepare('SELECT address FROM wallets WHERE is_blacklisted=1').pluck().all());
-  const candidates = [...new Set([...favorites, ...profileSeeds, ...sampled])]
+  const early = new Set(earlyPools(db, now).filter(pool => pool.early && pool.security !== 'REJECT').map(pool => pool.address));
+  const signals = db.prepare(`SELECT json_extract(detail,'$.wallet') AS wallet,json_extract(detail,'$.pool') AS pool
+    FROM public_activity_events WHERE happened_at>=? AND json_extract(detail,'$.openingDepositUsd')>0
+    ORDER BY happened_at DESC`).all(now - DAY).filter(row => early.has(row.pool)).map(row => row.wallet);
+  const candidates = [...new Set([...favorites, ...signals, ...profileSeeds, ...sampled])]
     .filter(address => isAddress(address) && !blocked.has(address)).slice(0, Math.max(settings.candidates, favorites.size));
   if (!candidates.length) return;
   const source = 'Meteora DLMM Data API';

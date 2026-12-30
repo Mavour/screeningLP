@@ -111,6 +111,9 @@ const migrations = [
     PRIMARY KEY(signature,position),
     FOREIGN KEY(signature,position) REFERENCES public_activity_events(signature,position)
   );`,
+  `ALTER TABLE public_telegram_delivery ADD COLUMN last_error TEXT;
+  CREATE TABLE public_inbox_sources (signature TEXT NOT NULL REFERENCES event_inbox(signature), address TEXT NOT NULL,
+    PRIMARY KEY(signature,address));`,
 ];
 
 const positionFields = [
@@ -202,7 +205,8 @@ export function savePublicPosition(db, row) {
 export function savePublicOpening(db, event) {
   db.prepare(`INSERT INTO public_activity_events(signature,position,happened_at,detail) VALUES (?,?,?,?)
     ON CONFLICT(signature,position) DO UPDATE SET detail=excluded.detail
-    WHERE json_extract(public_activity_events.detail,'$.openingDepositUsd') IS NULL`)
+    WHERE json_extract(public_activity_events.detail,'$.openingDepositUsd') IS NULL
+      OR (json_extract(public_activity_events.detail,'$.depositUsd') IS NULL AND json_extract(excluded.detail,'$.depositUsd') IS NOT NULL)`)
     .run(event.signature, event.position, event.timestamp, JSON.stringify(event));
 }
 
@@ -210,15 +214,15 @@ export function publicActivity(db) {
   return db.prepare(`SELECT e.detail FROM public_activity_events e
     JOIN wallets w ON w.address=json_extract(e.detail,'$.wallet') AND w.is_blacklisted=0
     WHERE json_extract(e.detail,'$.openingDepositUsd')>=?
-    ORDER BY e.happened_at DESC LIMIT 200`).all(PUBLIC_OPENING_MIN_USD)
+    ORDER BY e.happened_at DESC, e.signature, e.position`).all(PUBLIC_OPENING_MIN_USD)
     .map(row => JSON.parse(row.detail));
 }
 
 export function publicOpening(db, wallet, signature, position) {
   const detail = db.prepare(`SELECT e.detail FROM public_activity_events e
     JOIN wallets w ON w.address=json_extract(e.detail,'$.wallet') AND w.is_blacklisted=0
-    WHERE e.signature=? AND e.position=? AND w.address=? AND json_extract(e.detail,'$.openingDepositUsd')>=?`)
-    .pluck().get(signature, position, wallet, PUBLIC_OPENING_MIN_USD);
+    WHERE e.signature=? AND e.position=? AND w.address=?`)
+    .pluck().get(signature, position, wallet);
   return detail ? JSON.parse(detail) : null;
 }
 

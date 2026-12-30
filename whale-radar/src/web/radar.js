@@ -56,7 +56,9 @@ if (radarState) {
     radarState.dataset.radarState = status;
     radarState.querySelector('.radar-state').textContent = stateLabel[status];
     const time = radarState.querySelector('time');
-    if (updatedAt) time.textContent = new Date(updatedAt).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
+    if (updatedAt) time.textContent = new Intl.DateTimeFormat('id-ID', {
+      dateStyle: 'medium', timeStyle: 'medium', timeZone: 'Asia/Makassar',
+    }).format(new Date(updatedAt)) + ' WITA';
   }
 
   function isUsingPage(main) {
@@ -80,13 +82,35 @@ if (radarState) {
         [...openBins].slice(0, 3).forEach(details => refreshBins(details));
         refreshSelectedRange(main);
       }
-      if (health.revision === document.body.dataset.radarRevision || isUsingPage(main)) return;
+      const feed = main.querySelector('[data-live-feed]');
+      if (health.revision === document.body.dataset.radarRevision || (isUsingPage(main) && !feed)) return;
+      if (feed && (new URLSearchParams(location.search).get('page') > 1 || feed.contains(document.activeElement))) return;
 
       const page = await fetch(location.origin + location.pathname + location.search, { signal: AbortSignal.timeout(8000) });
-      if (!page.ok || isUsingPage(main)) return;
+      if (!page.ok || (!feed && isUsingPage(main))) return;
       const updated = new DOMParser().parseFromString(await page.text(), 'text/html');
       const next = updated.querySelector('main');
-      if (!next || isUsingPage(main)) return;
+      if (!next) return;
+      if (feed) {
+        const incoming = next.querySelector('[data-live-feed]');
+        if (!incoming || feed.contains(document.activeElement)) return;
+        const cards = [...feed.querySelectorAll('[data-event]')];
+        const anchor = cards.find(card => card.getBoundingClientRect().bottom > 0);
+        const top = anchor?.getBoundingClientRect().top;
+        const previous = new Map(cards.map(card => [card.dataset.event, card]));
+        if (incoming.innerHTML !== feed.innerHTML) {
+          for (const card of incoming.querySelectorAll('[data-event]')) {
+            const existing = previous.get(card.dataset.event);
+            if (existing?.outerHTML === card.outerHTML) card.replaceWith(existing);
+          }
+          feed.replaceChildren(...incoming.childNodes);
+          const kept = anchor && [...feed.querySelectorAll('[data-event]')].find(card => card.dataset.event === anchor.dataset.event);
+          if (window.scrollY > 0 && kept) window.scrollBy(0, kept.getBoundingClientRect().top - top);
+        }
+        document.body.dataset.radarRevision = updated.body.dataset.radarRevision ?? health.revision;
+        return;
+      }
+      if (isUsingPage(main)) return;
       const offsets = [...main.querySelectorAll('.scroll')].map(el => el.scrollLeft);
       main.replaceWith(next);
       refreshSelectedRange(next);

@@ -1,25 +1,25 @@
-# Telegram di VPS
+# Smart Whale LP Radar di VPS
 
-## Aktifkan notifikasi
-
-Dari folder `screeningLP` di VPS:
+Jalankan dari checkout `screeningLP` yang digunakan kedua proses PM2. Pertahankan `.env`, `data/`, `whale-radar/data/`, dan jalur `RADAR_DB` yang sudah aktif. Cadangkan database aktif dengan SQLite `.backup` agar salinan menyertakan transaksi dari WAL.
 
 ```bash
+git status --short
 git pull --ff-only origin main
-nano whale-radar/.env
-```
-
-Set `RADAR_PUBLIC_TELEGRAM=1`. Worker bisa memakai `TELEGRAM_BOT_TOKEN` dan `ALLOWED_CHAT_ID` dari `.env` utama. Set `RADAR_CHAT_ID` di `whale-radar/.env` jika tujuan alert berbeda. Bot harus sudah bisa mengirim pesan ke chat tujuan.
-
-```bash
-pm2 restart whale-radar --update-env
-pm2 restart lp-scanner --update-env
+npm ci --omit=dev
+npm --prefix whale-radar ci --omit=dev
+pm2 restart lp-scanner whale-radar --update-env
 curl -fsS -u radar http://127.0.0.1:9011/web/public-status
 ```
 
-`telegram.state: "enabled"` berarti pengiriman sudah disiapkan. `telegram.lastDeliveredAt` terisi setelah Telegram mengonfirmasi pesan pertama. Alert dipicu pembukaan posisi dengan deposit minimal US$2.000 dalam satu transaksi.
+Ganti `radar` dengan username dashboard yang aktif. Tinjau modifikasi tracked di VPS jika `git pull --ff-only` berhenti. Simpan setting modifikasi lokal sebelum melanjutkan.
 
-Buka **/menu → Filter alert Whale Radar** untuk mengatur DEGEN (di bawah US$10 juta), SEMI (US$10–50 juta, termasuk kedua batas), dan SAVE (di atas US$50 juta atau aset mayor seperti SOL dan HYPE). Semua kategori aktif secara default. Saat kategori dinyalakan kembali, pengiriman dimulai dari pembukaan baru. Bot dan worker membaca pengaturan yang sama dari `data/radar-alert-filters.json` di checkout, jadi jalankan keduanya dari checkout yang sama. Halaman Openings tetap menampilkan ketiga kategori dan memisahkan posisi yang menunggu data market cap.
+## Setting dan mode shadow
+
+**/menu → Filter alert Whale Radar** dan **Web → Settings** memakai `data/smart-whale-config.json`. Pada startup pertama atau saat penyimpanan pertama, versi 1 mengimpor `data/user-config.json` dan `data/radar-alert-filters.json`. Minimum lama diimpor dari field `minDepositUsd`, `minUsd`, `thresholdUsd`, atau `minimumDepositUsd` per kategori, dari `minDepositUsd` global, atau dari `RADAR_PUBLIC_MIN_DEGEN_USD`, `RADAR_PUBLIC_MIN_SEMI_USD`, `RADAR_PUBLIC_MIN_SAVE_USD`, `RADAR_PUBLIC_MIN_FAVORITE_USD`, `RADAR_PUBLIC_MIN_DEPOSIT_USD` dan `RADAR_PUBLIC_OPENING_MIN_USD`. Jika US$500 sebelumnya berasal dari perubahan source atau nama setting lain, masukkan nilai aktif itu sebelum pengiriman diaktifkan. Minimum alert berlaku untuk deposit per posisi dalam satu transaksi. Agregat whale tetap lebih dari US$2.000 per wallet–pool.
+
+Untuk shadow, jalankan worker dengan `RADAR_PUBLIC_TELEGRAM=0`. Periksa Health, lalu cocokkan event sampel di History dengan transfer dan instruksi DLMM di Solscan. Nyalakan pengiriman melalui `RADAR_PUBLIC_TELEGRAM=1` di `whale-radar/.env` setelah hasil diperiksa. Restart hanya `whale-radar` untuk perubahan kredensial atau mode env. Pengaturan strategi dari menu berlaku langsung. Watchlist wallet terverifikasi/favorit merekonsiliasi RPC lintas pool. Discovery pool tetap menyampel alamat untuk subscription.
+
+Telegram memproses event maksimal 10 menit dari waktu transaksi dan mulai setelah opt-in. Status `sent` memerlukan respons sukses dari Telegram. Jika jaringan putus setelah Telegram menerima pesan, retry bisa menghasilkan duplikat karena Telegram tidak menyediakan kunci idempotensi untuk `sendMessage`. Closing tanpa pengembalian likuiditas tidak memiliki nominal deposit.
 
 ## Buka dashboard melalui IP dan port
 

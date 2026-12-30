@@ -2,6 +2,7 @@ import WebSocket from 'ws';
 import { getMeta, setMeta, watchlist } from '../db.js';
 import { parallel } from '../clients/http.js';
 import { enqueue } from './worker.js';
+import { catchUp } from './catch-up.js';
 import { PROGRAM } from '../strategy/instructions.js';
 
 export function watchActivity(ctx, options = {}) {
@@ -21,6 +22,7 @@ export function watchActivity(ctx, options = {}) {
   let configured = null;
   let lastStatus = 0;
   let syncing;
+  const started = Date.now();
   const pending = new Set();
 
   function closeSocket() {
@@ -35,6 +37,10 @@ export function watchActivity(ctx, options = {}) {
   async function reconcile(wallets) {
     return parallel(wallets, settings.concurrency, async wallet => {
       try {
+        if (options.durable) {
+          await catchUp(ctx, wallet, cursorPrefix + '-cursor:' + wallet, { pageSize, startAt: ctx.startedAt ?? started, attribute: true });
+          return true;
+        }
         const key = cursorPrefix + '-cursor:' + wallet;
         const slotKey = cursorPrefix + '-slot:' + wallet;
         const previous = getMeta(db, key);
@@ -89,7 +95,7 @@ export function watchActivity(ctx, options = {}) {
         if (Date.now() - lastPong > 45000 || subscriptions.size < wallets.length) stream.terminate();
         else {
           stream.ping();
-          state('connected', wallets.length);
+          if (!options.durable || caughtUp.size === wallets.length) state('connected', wallets.length);
         }
       }, 30000);
     });
@@ -107,9 +113,16 @@ export function watchActivity(ctx, options = {}) {
       if (wallets[payload.id - 1] && Number.isInteger(payload.result) && !subscriptions.has(payload.result)) {
         subscriptions.set(payload.result, wallets[payload.id - 1]);
         if (subscriptions.size === wallets.length) {
-          state('connected', wallets.length);
+          state(options.durable ? 'catching_up' : 'connected', wallets.length);
           const work = reconcile(wallets).then(results => {
             if (socket !== stream) return;
+            if (options.durable) {
+              if (results.every(result => result.value)) {
+                for (const wallet of wallets) caughtUp.add(wallet);
+                state('connected', wallets.length);
+              } else stream.terminate();
+              return;
+            }
             results.forEach((result, index) => {
               if (!result.value) return;
               const wallet = wallets[index];
@@ -136,8 +149,8 @@ export function watchActivity(ctx, options = {}) {
       const slot = payload.params.result.context?.slot;
       if (slot != null && slot > (received.get(wallet)?.slot ?? 0)) received.set(wallet, { signature: value.signature, slot });
       db.transaction(() => {
-        if (!value.err && accepts(value.logs ?? [])) enqueue(db, [value.signature]);
-        if (caughtUp.has(wallet) && slot != null) {
+        if (!value.err && accepts(value.logs ?? [])) enqueue(db, [value.signature], Date.now(), options.durable ? wallet : null);
+        if (!options.durable && caughtUp.has(wallet) && slot != null) {
           const key = cursorPrefix + '-slot:' + wallet;
           if (slot > Number(getMeta(db, key) ?? 0)) {
             setMeta(db, cursorPrefix + '-cursor:' + wallet, value.signature);

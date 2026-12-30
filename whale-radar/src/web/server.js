@@ -6,8 +6,11 @@ import rateLimit from '@fastify/rate-limit';
 import formbody from '@fastify/formbody';
 import bcrypt from 'bcryptjs';
 import radarAlertFilters from '../../../src/state/radarAlertFilters.store.js';
-import { DAY, PUBLIC_OPENING_MIN_USD, SOL } from '../config.js';
-import { getMeta, latestPools, publicActivity, publicOpening, scheduleWallet } from '../db.js';
+import constants from '../../../src/lib/constants.js';
+import { feedEvents } from '../feed.js';
+import { earlyPools } from '../early-watch.js';
+import { DAY, SOL } from '../config.js';
+import { getMeta, latestPools, publicActivity, publicOpening, scheduleWallet, touchWallet } from '../db.js';
 import { trending, whalePools } from '../intel/pools.js';
 import { isAddress, isSignature } from '../strategy/instructions.js';
 import { smartLpStatus } from '../discovery/smart-lp.js';
@@ -24,7 +27,8 @@ const escape = input => String(input ?? '').replace(/[&<>"']/g, char =>
 const num = (n, digits = 2) => Number.isFinite(n) ? n.toLocaleString('en-US', { maximumFractionDigits: digits }) : '–';
 const pct = (value, digits = 2) => value == null ? '–' : num(value, digits) + '%';
 const usd = n => n == null ? '–' : '$' + num(n);
-const when = time => time ? new Date(time).toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : '–';
+const wita = new Intl.DateTimeFormat('id-ID', { dateStyle: 'medium', timeStyle: 'medium', timeZone: 'Asia/Makassar' });
+const when = time => time ? wita.format(new Date(time)) + ' WITA' : '–';
 const age = value => value ? num((Date.now() - value) / DAY, 1) + ' d' : '–';
 const metric = (text, source) => '<span title="' + escape(source) + '">' + text + '</span>';
 const raw = value => escape(value ?? '–');
@@ -76,8 +80,6 @@ const descriptions = {
   'Pools with tracked wallets': 'Open liquidity positions grouped by pool.',
   'Trending pools': 'Pools ranked by fees, volume momentum, liquidity, and wallet activity.',
   Alerts: 'Position openings and liquidity additions recorded by Whale Radar.',
-  'Observed openings': 'Confirmed Meteora position openings with a deposit of at least US' +
-    usd(PUBLIC_OPENING_MIN_USD) + ' in one transaction.',
   'Smart LP leaderboard': 'Radar ranking, source ranks, and results from the fixed follow-up window.',
 };
 
@@ -85,23 +87,25 @@ function main(req, title, contents) {
   const unit = displayUnit(req.query.unit);
   const current = new URL(req.url, 'http://localhost');
   const path = current.pathname;
-  const unitLinks = ['SOL', 'USDC'].map(option => {
+  const units = req.publicMode && ['/web', '/web/alerts', '/web/early', '/web/pools'].includes(path) ? ['SOL', 'USD'] : ['SOL', 'USDC'];
+  const unitLinks = units.map(option => {
     current.searchParams.set('unit', option);
-    return '<a href="' + escape(path + current.search) + '"' + (option === unit ? ' aria-current="true"' : '') +
+    return '<a href="' + escape(path + current.search) + '"' + (displayUnit(option) === unit ? ' aria-current="true"' : '') +
       (option === 'USDC' ? ' title="USDC equivalent at the latest available USDC/USD quote"' : '') + '>' + option + '</a>';
   }).join('');
   const health = req.publicHealth;
   const mode = health ? ({ live: 'LIVE · SOLANA', syncing: 'SYNCING', degraded: 'PARTIAL DATA', offline: 'WORKER OFFLINE' })[health.status] :
     req.radarMock ? 'MOCK DATA' : 'RADAR';
-  const dashboardTabs = req.publicMode ? [...tabs.slice(0, -1), ['Openings', '/alerts']] : tabs;
+  const dashboardTabs = req.publicMode ? [['Live Whale Feed', ''], ['Early Watch', '/early'], ['Smart Wallets', '/leaderboard'],
+    ['Pools', '/pools'], ['History', '/alerts'], ['Settings', '/settings'], ['Health', '/health']] : tabs;
   return '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
     '<title>' + escape(title) + ' · Whale Radar</title><link rel="stylesheet" href="/web/radar.css"><script defer src="/web/radar.js"></script></head>' +
     '<body' + (health ? ' data-radar-revision="' + escape(health.revision) + '"' : '') +
     '><aside class="rail"><a class="brand" href="/web"><span class="brand-mark" aria-hidden="true"><i></i></span>' +
-    '<span>Whale Radar<small>METEORA DLMM</small></span></a><nav aria-label="Dashboard">' +
+    '<span>Smart Whale LP Radar<small>METEORA DLMM</small></span></a><nav aria-label="Dashboard">' +
     dashboardTabs.map(([label, route], i) => '<a href="/web' + route + '?unit=' + unit + '"' +
       (path === '/web' + route || (route === '/wallets' && path.startsWith('/web/wallets/')) ? ' aria-current="page"' : '') +
-      '><span aria-hidden="true" class="nav-symbol">' + symbols[i] + '</span>' + label + '</a>').join('') +
+      '><span aria-hidden="true" class="nav-symbol">' + (symbols[i] ?? '◎') + '</span>' + label + '</a>').join('') +
     '</nav><div class="rail-foot"><span class="network-dot"></span> Solana mainnet</div></aside>' +
     '<div class="workspace"><header class="topbar"><span class="scope"' +
     (health ? ' data-radar-state="' + health.status + '"' : '') + '><span class="network-dot"></span><span class="radar-state">' + mode +
@@ -187,6 +191,7 @@ function poolRankRows(db, address) {
 
 function verificationLabel(evaluation) {
   if (evaluation.cohort === 'comparison') return 'Comparison cohort';
+  if (evaluation.status === 'observed') return 'Observed';
   if (evaluation.status === 'verified') return '<span class="badge">Verified Smart LP</span>';
   return ({ candidate: 'Candidate', pending: 'Candidate · in evaluation', insufficient: 'Insufficient evidence',
     inconclusive: 'Inconclusive', not_qualified: 'Did not qualify', stale: 'Verification expired' })[evaluation.status] ?? 'Unverified';
@@ -200,10 +205,13 @@ function evidencePanels(db, req, address) {
   const history = db.prepare('SELECT * FROM smart_lp_evaluations WHERE wallet=? ORDER BY starts_at DESC').all(address);
   const result = '<p class="source-note">' + verificationLabel(evaluation) +
     (measurements.reason ? ' · ' + raw(measurements.reason.replaceAll('_', ' ')) : '') + '</p>';
-  const periods = table(['Cohort','Start','End','Result','Excess vs hold','Positive weeks','Audited positions'], history.map(row => {
+  const periods = table(['Cohort','Start','End','Result','Net P/L','Net ROI','Win rate','Open loss','Realized drawdown','Excess vs hold','Positive weeks','Profit concentration','Audited positions'], history.map(row => {
     const details = JSON.parse(row.evidence ?? '{}');
     return [raw(row.cohort), when(row.starts_at), when(row.ends_at), raw(row.status.replaceAll('_', ' ')),
-      money(req, db, details.netExcess), num(details.positiveWeeks), num(details.benchmarked)];
+      money(req, db, details.netPnl, null, true), pct(details.roi == null ? null : details.roi * 100),
+      pct(details.winRate == null ? null : details.winRate * 100), money(req, db, details.openLoss, null, true),
+      money(req, db, details.realizedDrawdownSol), money(req, db, details.netExcess, null, true), num(details.positiveWeeks),
+      pct(details.largestShare == null ? null : details.largestShare * 100), num(details.benchmarked)];
   }));
   return result + '<div class="overview-grid">' + panel('Pool ranks', '', table(['Pool','Rank','Metric','Source','Observed'],
     ranks.map(rank => [poolLink(rank.pool, pools.get(rank.pool)), '#' + num(rank.rank), 'Total native PnL',
@@ -214,20 +222,25 @@ function smartLeaderboard(db, req) {
   if (req.publicMode) {
     const { health, leaderboardAt, wallets, favorites } = publicSmartLpReport(db);
     const coverage = health ? num(health.measured) + ' / ' + num(health.candidates) + ' wallets measured · ' +
-      num(health.incomplete) + ' incomplete · ' + num(health.eligible) + ' eligible · scan ' + raw(health.state) :
-      'Waiting for the first Smart LP scan';
+      num(health.incomplete) + ' incomplete' + (Number.isFinite(health.eligible) ? ' · ' + num(health.eligible) + ' eligible' : '') +
+      ' · scan ' + raw(health.state) + ' · ' + num(health.windowDays) + ' days · minimum ' + num(health.minClosed) + ' closes' : '';
+    const empty = { running: 'Smart LP scan in progress. Rankings appear when the scan finishes.',
+      complete: 'No wallets met the Smart LP ranking criteria.', partial: 'No wallets could be ranked from the available history.',
+      retained: 'Smart LP rankings are unavailable because wallet history is incomplete.' };
     const favoriteStatus = { queued: 'Queued for evaluation', history_unavailable: 'History unavailable · will retry',
       did_not_qualify: 'Ranking criteria not met', eligible: 'Eligible · unranked' };
     const favoriteRows = favorites.map(row => [linkWallet(row.wallet, req), favoriteStatus[row.status]]);
+    const rankings = wallets.length ? table(['Wallet','Radar rank','Score','Realized PnL','ROI','Win rate','Closed','Smart LP status'], wallets.map(row =>
+      [linkWallet(row.wallet, req, 'closed') + (row.favorite ? ' <span title="Favorite">★</span>' : ''),
+        num(row.rank), num(row.score), money(req, db, row.pnlSol, null, true),
+        pct(row.roi * 100), pct(row.winRate * 100), num(row.closedPositions), verificationLabel(row)])) :
+      '<p class="panel leaderboard-empty">' + (empty[health?.state] ?? 'Waiting for the first Smart LP scan.') + '</p>';
     return '<p class="source-note">Radar ranks Solana wallets using closed-position PnL from Meteora. ' +
       'Each ranked candidate is evaluated on a separate follow-up period.</p>' +
-      '<p class="source-note">' + coverage + (health ? ' · ' + num(health.windowDays) + ' days · minimum ' +
-        num(health.minClosed) + ' closes' : '') + ' · ranked ' + when(leaderboardAt) + '</p>' +
+      (coverage ? '<p class="source-note">' + coverage + (leaderboardAt ? ' · ranked ' + when(leaderboardAt) : '') + '</p>' : '') +
+      '<div class="leaderboard-results">' +
       (favoriteRows.length ? panel('Favorite wallets', '', table(['Wallet', 'Smart LP screening'], favoriteRows)) : '') +
-      table(['Wallet','Radar rank','Score','Realized PnL','ROI','Win rate','Closed','Smart LP status'], wallets.map(row =>
-        [linkWallet(row.wallet, req, 'closed') + (row.favorite ? ' <span title="Favorite">★</span>' : ''),
-          num(row.rank), num(row.score), money(req, db, row.pnlSol, null, true),
-          pct(row.roi * 100), pct(row.winRate * 100), num(row.closedPositions), verificationLabel(row)]));
+      rankings + '</div>';
   }
   const rows = db.prepare(`SELECT * FROM wallets WHERE is_blacklisted=0 AND (current_rank IS NOT NULL OR
     EXISTS(SELECT 1 FROM smart_lp_evaluations WHERE wallet=wallets.address AND cohort='candidate'))
@@ -453,12 +466,13 @@ function openingDetails(opening, position, info) {
     info?.tokenX === SOL);
   const endpoints = range ? [...new Set([range.min, range.max])].map(value => (value > 0 ? '+' : '') + pct(value || 0)).join(' to ') :
     Number.isInteger(bins?.lower) && Number.isInteger(bins?.upper) ? `Bins ${num(bins.lower, 0)} to ${num(bins.upper, 0)}` : '–';
-  const status = position?.status === 'closed' ? 'Closed' : position?.current_observation ? 'Open' :
+  const status = opening.closed || position?.status === 'closed' ? 'Closed' : position?.current_observation ? 'Open' :
     position ? 'Last observed open · ' + when(position.last_checked_at) : 'Outside the latest position sample';
-  return '<div id="opening-details">' + panel('Position opening', '',
+  return '<div id="opening-details">' + panel(opening.kind === 'added' ? 'Liquidity added' : opening.kind === 'removed' ? 'Liquidity removed' :
+    opening.kind === 'closed' ? 'Position closed' : 'Position opening', '',
     table(['Pool', 'Position', 'Opening deposit', 'Strategy', 'Opening range', 'Opened', 'Current status'], [[
       poolLink(opening.pool, info?.name ?? position?.pool_name), raw(opening.position),
-      '<strong>' + usd(opening.openingDepositUsd) + '</strong>', raw(opening.label), raw(endpoints),
+      '<strong>' + usd(opening.openingDepositUsd ?? opening.removedUsd) + '</strong>', raw(opening.label), raw(endpoints),
       '<a class="external" href="https://solscan.io/tx/' + encodeURIComponent(opening.signature) + '" rel="noreferrer">' +
         when(opening.timestamp) + ' ↗</a>', status,
     ]], true)) + '</div>';
@@ -603,6 +617,7 @@ export function createWeb({ db, settings, tools }) {
   app.get('/web/radar.css', (_, reply) => reply.type('text/css; charset=utf-8').send(css));
   app.get('/web/radar.js', (_, reply) => reply.type('application/javascript; charset=utf-8').send(js));
   app.get('/web', (req, reply) => {
+    if (req.publicMode) return page(reply, req, 'Live Whale Feed', publicFeed(db, req));
     const midnight = Math.floor(Date.now() / DAY) * DAY;
     const count = db.prepare(`SELECT (SELECT count(*) FROM wallets) AS wallets,
       (SELECT count(*) FROM positions WHERE status='open') AS positions,
@@ -639,6 +654,50 @@ export function createWeb({ db, settings, tools }) {
       '<a href="/web/export.csv?table=positions">Positions CSV</a>' +
       (req.publicMode ? '' : '<a href="/web/export.csv?table=alerts">Alerts CSV</a>') + '</div>');
   });
+  app.get('/web/early', (req, reply) => page(reply, req, 'Early Watch',
+    panel('Pool activity', '', table(['Pool', 'TVL', '5m pool volume', '1h pool volume', 'Momentum',
+      'Pool / token age', 'Fee/TVL', 'Unique traders', 'Organic', 'Security', 'Updated'], earlyPools(db).map(pool => [
+      poolLink(pool.address, pool.name), usd(pool.tvl), usd(pool.volume5), usd(pool.volume1), pct(pool.volumeChange),
+      num(pool.poolAgeHours) + 'h / ' + num(pool.tokenAgeHours) + 'h', pct(pool.feeTvlPct), num(pool.uniqueTraders),
+      num(pool.organicScore), raw(pool.security), when(pool.observedAt),
+    ])))));
+  app.get('/web/health', (req, reply) => {
+    const health = publicHealth(db);
+    return page(reply, req, 'Health', panel('Pipeline', '', table(['Stage', 'State', 'Updated'], [
+      ['Subscriptions', raw(health.websocket), raw(health.subscribedPools) + ' addresses'],
+      ['Discovery', raw(health.scanState), when(health.scanCompletedAt)],
+      ['Market', raw(health.marketState), when(health.marketAt)],
+      ['Early Watch', raw(health.earlyState), when(health.earlyAt)],
+      ['Wallet refresh', raw(health.walletsState), when(health.walletsAt)],
+      ['RPC inbox', raw(health.queue.pending) + ' pending · ' + raw(health.queue.unresolved) + ' with errors', when(health.lastTransactionAt)],
+      ['Event verification', 'Last verified', when(health.lastVerifiedAt)],
+      ['Telegram', raw(health.telegram.state), when(health.telegram.lastDeliveredAt)],
+    ])));
+  });
+  app.get('/web/settings', (req, reply) => page(reply, req, 'Settings', settingsForm(token('settings'))));
+  app.post('/web/settings', (req, reply) => {
+    const { csrf, action, key, value } = req.body ?? {};
+    if (typeof csrf !== 'string' || !equal(csrf, token('settings'))) return reply.code(403).send('Invalid CSRF token');
+    try {
+      if (action === 'minimum') radarAlertFilters.setMinimum(key, value);
+      else if (action === 'toggle' && radarAlertFilters.TIERS.includes(key)) radarAlertFilters.toggle(key);
+      else if (action === 'early') radarAlertFilters.setEarly(key, value);
+      else if (action === 'wallet') radarAlertFilters.setWallet(key, value);
+      else if (action === 'established') radarAlertFilters.setEstablished(key, value);
+      else if (action === 'reset') radarAlertFilters.reset(key);
+      else if (action === 'favorite' && isAddress(value)) {
+        db.transaction(() => {
+          touchWallet(db, value, Date.now());
+          db.prepare('UPDATE wallets SET is_favorite=1 WHERE address=? AND is_blacklisted=0').run(value);
+          resetSmartLpFavorite(db, value);
+        }).immediate();
+      } else throw new Error('Invalid settings action');
+      return reply.code(303).header('location', '/web/settings').send();
+    } catch (error) {
+      reply.code(400);
+      return page(reply, req, 'Settings', '<p role="alert">' + escape(error.message) + '</p>' + settingsForm(token('settings')));
+    }
+  });
   app.get('/web/wallets', (req, reply) => page(reply, req, 'Wallets', req.publicMode ? publicWhaleList(db, req) : walletList(db, req)));
   app.get('/api/agent-dorm/status', (_req, reply) => {
     if (!getMeta(db, 'public_snapshot_at')) return reply.code(503).send({ error: 'Public Radar not ready' });
@@ -658,8 +717,8 @@ export function createWeb({ db, settings, tools }) {
         AND EXISTS (SELECT 1 FROM whale_deposits WHERE wallet=? AND pool=?)) OR
         EXISTS (SELECT 1 FROM public_activity_events e JOIN wallets w ON w.address=? AND w.is_blacklisted=0
           WHERE e.position=? AND json_extract(e.detail,'$.wallet')=w.address
-            AND json_extract(e.detail,'$.pool')=? AND json_extract(e.detail,'$.openingDepositUsd')>=?)`)
-      .get(id, position.wallet, position.pool, position.wallet, id, position.pool, PUBLIC_OPENING_MIN_USD))) {
+            AND json_extract(e.detail,'$.pool')=?)`)
+      .get(id, position.wallet, position.pool, position.wallet, id, position.pool))) {
       return reply.code(404).send();
     }
     let cached = binCache.get(id);
@@ -781,23 +840,7 @@ export function createWeb({ db, settings, tools }) {
   app.get('/web/alerts', (req, reply) => {
     const wallet = req.query.wallet;
     const pool = req.query.pool;
-    if (req.publicMode) {
-      const openings = publicActivity(db);
-      if (!openings.length) {
-        const message = req.publicHealth?.status === 'syncing' ? 'Waiting for the first pool scan.' :
-          'No qualifying openings have been verified yet.';
-        return page(reply, req, 'Observed openings', '<p class="panel openings-empty">' + message + '</p>');
-      }
-      const pools = new Map(latestPools(db).map(item => [item.address, item]));
-      const pending = openings.filter(row => !row.alertMarket);
-      const sections = radarAlertFilters.TIERS.map(tier => {
-        const rows = openings.filter(row => row.alertMarket?.tier === tier);
-        return panel(tier, '', rows.length ? publicActivityTable(req, rows, pools) :
-          '<p class="openings-empty">No verified openings in this category.</p>');
-      });
-      if (pending.length) sections.push(panel('Pending market cap', '', publicActivityTable(req, pending, pools)));
-      return page(reply, req, 'Observed openings', '<div class="opening-sections">' + sections.join('') + '</div>');
-    }
+    if (req.publicMode) return page(reply, req, 'History', publicFeed(db, req));
     const clauses = ['sent_at IS NOT NULL'];
     const args = [];
     if (wallet && isAddress(wallet)) { clauses.push('wallet=?'); args.push(wallet); }
@@ -840,4 +883,75 @@ export function createWebhook({ db, settings }) {
     return reply.code(200).send({ accepted });
   });
   return app;
+}
+
+function eventAmount(db, unit, value) {
+  const quote = Number(getMeta(db, 'sol_usd'));
+  return unit === 'SOL' && quote > 0 && Number.isFinite(value) ? num(value / quote) + ' SOL est. · ' + usd(value) : usd(value);
+}
+
+function publicFeed(db, req) {
+  const { events, count, page, size } = feedEvents(db, req.query);
+  const unit = displayUnit(req.query.unit);
+  const path = new URL(req.url, 'http://localhost').pathname;
+  const filterKeys = ['wallet', 'mint', 'pool'];
+  const form = '<form class="filters"><input type="hidden" name="unit" value="' + unit + '">' +
+    filterKeys.map(key => '<label>' + key + '<input name="' + key + '" value="' + escape(req.query[key]) + '"></label>').join('') +
+    '<label>Tier<select name="tier">' + ['', 'DEGEN', 'SEMI', 'SAVE', 'UNKNOWN'].map(tier =>
+      '<option value="' + tier + '"' + (tier === req.query.tier ? ' selected' : '') + '>' + (tier || 'All') + '</option>').join('') +
+    '</select></label><button>Apply</button></form>';
+  const paging = new URL(req.url, 'http://localhost').searchParams;
+  const link = (number, label) => {
+    paging.set('page', number);
+    return '<a href="' + escape(path + '?' + paging) + '">' + label + '</a>';
+  };
+  const pageNav = '<nav class="tabs" aria-label="Feed pages">' +
+    (page > 1 ? link(page - 1, 'Previous') : '') +
+    '<span>' + count + ' events · Page ' + page + ' of ' + Math.max(1, Math.ceil(count / size)) + '</span>' +
+    (page * size < count ? link(page + 1, 'Next') : '') + '</nav>';
+  const actions = { opened: 'Opened', added: 'Added', removed: 'Removed', closed: 'Closed' };
+  const ordered = [...events].sort((a, b) => Number(b.confluence) - Number(a.confluence) || b.timestamp - a.timestamp);
+  const cards = ordered.map(event => {
+    const market = event.alertMarket;
+    const coin = market ? raw(market.symbol || market.mint) + ' <span class="badge">' + raw(market.tier) + '</span>' +
+      (market.marketCapUsd == null ? '' : ' ' + compactUsd(market.marketCapUsd)) : 'Unknown tier';
+    return '<article class="feed-card panel" data-event="' + escape(event.id) + '"><header><strong>' +
+      raw(event.pool.pair) + '</strong><time>' + when(event.timestamp) + '</time></header><div>' + coin + '</div>' +
+      '<div class="feed-badges"><span class="badge">' + actions[event.kind] + (event.closed && event.kind !== 'closed' ? ' + Closed' : '') +
+      '</span><span class="badge">' + raw(event.quality) + '</span>' + (event.favorite ? '<span class="badge">Favorite</span>' : '') +
+      (event.confluence ? '<span class="badge gain">Confluence</span>' : '') + '</div>' +
+      '<div><strong>' + eventAmount(db, unit, event.value) + '</strong>' +
+      (event.removedUsd != null && event.value !== event.removedUsd ? ' · Removed ' +
+        eventAmount(db, unit, event.removedUsd) : '') +
+      ' · ' + raw(event.label) + '</div><div><span class="badge">' + raw(event.status) + '</span> ' + raw(event.reason) +
+      '</div><footer>' + linkWallet(event.wallet, req, null, event) + ' · <a href="' + escape(event.transactionUrl) +
+      '" rel="noreferrer">Transaction ↗</a></footer></article>';
+  }).join('');
+  return form + '<section data-live-feed>' + pageNav + (events.length ? '<div class="feed-grid">' + cards + '</div>' :
+    '<p class="panel openings-empty">No verified activity matches these filters.</p>') + pageNav + '</section>';
+}
+
+function settingsForm(csrf) {
+  const { filters, early, wallet, established } = radarAlertFilters.loadConfig();
+  const form = (action, key, content, button) => '<form class="filters" method="post"><input type="hidden" name="csrf" value="' +
+    csrf + '"><input type="hidden" name="action" value="' + escape(action) + '"><input type="hidden" name="key" value="' +
+    escape(key) + '">' + content + '<button>' + button + '</button></form>';
+  const number = (label, value) => '<label>' + escape(label) + '<input type="number" name="value" min="0" step="any" required value="' +
+    escape(value) + '"></label>';
+  const select = (label, value, choices) => '<label>' + escape(label) + '<select name="value">' +
+    choices.map(choice => '<option' + (String(choice) === String(value) ? ' selected' : '') + '>' + escape(choice) + '</option>').join('') +
+    '</select></label>';
+  return panel('Telegram deposit minimums', '', radarAlertFilters.TIERS.map(tier =>
+    form('minimum', tier, number(tier + ' USD per transaction', filters[tier].minDepositUsd), 'Save') +
+    form('toggle', tier, '', filters[tier].enabled ? 'Disable ' + tier : 'Enable ' + tier) +
+    form('reset', tier, '', 'Reset ' + tier)).join('')) +
+    panel('Favorites', '', form('favorite', '', '<label>Wallet<input name="value" maxlength="44" required></label>', 'Add favorite')) +
+    panel('Early Watch', '', Object.entries(early).map(([key, value]) => form('early', key, number(key, value), 'Save')).join('') +
+      form('reset', 'early', '', 'Reset Early Watch')) +
+    panel('Smart Wallets', '', Object.entries(wallet).map(([key, value]) => form('wallet', key, number(key, value), 'Save')).join('') +
+      form('reset', 'wallet', '', 'Reset Smart Wallets')) +
+    Object.entries(constants.MENU).map(([group, options]) => panel('Established · ' + group, '',
+      Object.entries(options).map(([key, meta]) => form('established', key, meta.type === 'number'
+        ? number(meta.label, established[key]) : select(meta.label, established[key], meta.options ?? [true, false]), 'Save')).join('') +
+      form('reset', group, '', 'Reset ' + group))).join('');
 }

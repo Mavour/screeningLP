@@ -107,6 +107,8 @@ meter::-webkit-meter-optimum-value { background: #3cafea; }
 .badge { display: inline-block; max-width: 100%; border: 1px solid #327899; border-radius: 5px; padding: 2px 6px; background: #18475d; color: #adeaff; font-size: 10px; font-weight: 650; }
 .source-note { margin: 17px 0 0; color: var(--muted); font-size: 12px; }
 .page-heading + .source-note { margin: -10px 0 16px; }
+.leaderboard-results { display: grid; gap: 16px; margin-top: 12px; }
+.leaderboard-empty { margin: 0; padding: 16px; color: var(--muted); }
 .exports { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 12px; }
 .filters { display: flex; align-items: end; gap: 9px; flex-wrap: wrap; border: 1px solid var(--line); border-radius: 11px; background: var(--panel); padding: 12px; margin: 0 0 16px; }
 .filters label, .profile label { display: grid; gap: 5px; color: var(--muted); font-size: 11px; font-weight: 600; }
@@ -188,3 +190,11 @@ button { cursor: pointer; }
   .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .stats section { padding: 12px; }
 }
+
+.feed-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,22rem),1fr)); gap: 12px; }
+.feed-card { display: grid; align-content: start; gap: 8px; padding: 14px; overflow-wrap: anywhere; }
+.feed-card header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 12px; }
+.feed-card time { font-size: .78rem; color: var(--muted); }
+.feed-badges { display: flex; flex-wrap: wrap; gap: 7px; }
+.tabs[aria-label="Feed pages"] { align-items: center; }
+.filters select { color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 8px; }

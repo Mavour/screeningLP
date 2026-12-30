@@ -52,12 +52,17 @@ function summarize(report) {
   const lockers = report.lockers || {};
   const lockedUsd = Object.values(lockers).reduce((s, l) => s + Number(l.usdLocked || l.lockedUsd || 0), 0);
 
+  const authority = name => {
+    if (Object.hasOwn(report, name)) return report[name];
+    if (Object.hasOwn(report.token ?? {}, name)) return report.token[name];
+    return undefined;
+  };
   return {
     score: num(report.score),
     scoreNormalised: num(report.score_normalised),
-    rugged: !!report.rugged,
-    mintAuthority: report.mintAuthority ?? report.token?.mintAuthority ?? null,
-    freezeAuthority: report.freezeAuthority ?? report.token?.freezeAuthority ?? null,
+    rugged: typeof report.rugged === "boolean" ? report.rugged : null,
+    mintAuthority: authority("mintAuthority"),
+    freezeAuthority: authority("freezeAuthority"),
     creator: report.creator || null,
     creatorBalance: creatorBal,
     creatorPct,
@@ -81,6 +86,7 @@ async function safeReport(mint) {
 }
 
 function num(v) {
+  if (v == null || v === "") return null;
   const n = Number(v);
   return Number.isFinite(n) ? n : null;
 }

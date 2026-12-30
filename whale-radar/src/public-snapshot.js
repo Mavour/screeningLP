@@ -4,8 +4,8 @@ import bs58 from 'bs58';
 import { PublicKey } from '@solana/web3.js';
 import { SOL, USDC, DAY, PUBLIC_OPENING_MIN_USD, WHALE_DEPOSIT_USD, finite } from './config.js';
 import { http, parallel, url } from './clients/http.js';
-import { normalizePool } from './clients/providers.js';
-import { getMeta, latestPools, openDb, publicActivity, refreshProfile, savePublicOpening, savePublicPosition, setMeta, snapshot, touchWallet } from './db.js';
+import { marketMint, normalizePool } from './clients/providers.js';
+import { getMeta, latestPools, openDb, refreshProfile, savePublicOpening, savePublicPosition, setMeta, snapshot, touchWallet } from './db.js';
 import { DLMM, MAX_TRANSACTION_VERSION, PROGRAM, isAddress, parsePositions } from './strategy/instructions.js';
 import { classifyOpeningMarket, openingMarketLookup } from './opening-market.js';
 
@@ -22,21 +22,38 @@ const rpc = async (method, params) => {
   return data.result;
 };
 
+async function indexedPages(read, path, query, field, rowKey) {
+  const all = new Map();
+  for (let page = 1; ; page++) {
+    const result = await read(path, { ...query, page });
+    if (!Array.isArray(result?.[field]) || typeof result.hasNext !== 'boolean') {
+      throw new Error('Invalid Meteora ' + field + ' page');
+    }
+    const before = all.size;
+    for (const row of result[field]) {
+      if (!isAddress(row?.[rowKey])) throw new Error('Invalid Meteora ' + field + ' identity');
+      all.set(row[rowKey], row);
+    }
+    if (!result.hasNext) return [...all.values()];
+    if (all.size === before) throw new Error('Meteora ' + field + ' pagination did not advance');
+  }
+}
+
 export function publicDatabasePath() {
   return process.env.RADAR_DB || fileURLToPath(new URL('../data/public-preview.sqlite', import.meta.url));
 }
 
 export function assertPublicDatabase(db) {
-  if (!getMeta(db, 'public_snapshot_at') && db.prepare('SELECT 1 FROM wallets LIMIT 1').get()) {
+  if (!getMeta(db, 'public_snapshot_at') && !getMeta(db, 'public_worker_started_at') && db.prepare('SELECT 1 FROM wallets LIMIT 1').get()) {
     throw new Error('Set RADAR_DB to a separate public preview database');
   }
 }
 
-export function openingDepositUsd(events, signature, position, pool, wallet) {
+export function openingDepositUsd(events, signature, position, pool, wallet, type = 'add') {
   if (!Array.isArray(events)) return null;
   const amounts = new Map();
   for (const event of events) {
-    if (event.eventType !== 'add' || event.signature !== signature || event.positionAddress !== position ||
+    if (event.eventType !== type || event.signature !== signature || event.positionAddress !== position ||
       event.poolAddress !== pool || event.userAddress !== wallet) continue;
     const usd = finite(event.totalUsd);
     if (usd == null || usd < 0 || !Number.isInteger(event.ixIndex)) return null;
@@ -103,6 +120,10 @@ export function publicStreamProviders(signal) {
       const data = await readIndex('/positions/' + position + '/historical', addEventsQuery);
       return data.events;
     },
+    async positionRemoves(position) {
+      const data = await readIndex('/positions/' + position + '/historical', { ...addEventsQuery, event_type: 'remove' });
+      return data.events;
+    },
     async volume5m(address, now) {
       const end = Math.floor(now / 300000) * 300;
       const data = await readIndex('/pools/' + address + '/volume/history',
@@ -113,20 +134,14 @@ export function publicStreamProviders(signal) {
       const info = await readIndex('/pools/' + address, {}, 120000);
       const pair = { poolAddress: address, binStep: info.pool_config?.bin_step, tokenX: info.token_x?.symbol,
         tokenY: info.token_y?.symbol, tokenXMint: info.token_x?.address, tokenYMint: info.token_y?.address };
-      const positions = new Map();
-      for (let page = 1; page <= 5; page++) {
-        const data = await readIndex('/positions/' + address + '/pnl', { user: wallet, status: 'open', page, page_size: 100 });
-        if (!Array.isArray(data.positions) || typeof data.hasNext !== 'boolean') throw new Error('Invalid public pool index response');
-        for (const row of data.positions) {
-          if (row.isClosed !== false || !isAddress(row.positionAddress)) throw new Error('Incomplete public open position');
-          positions.set(row.positionAddress, {
-            position: normalizePosition(row, pair, wallet, new Map(), now),
-            indexedAt: (row.updatedAt ?? row.createdAt ?? 0) * 1000,
-          });
-        }
-        if (!data.hasNext) return { positions, pool: poolData(info, now) };
-      }
-      throw new Error('Public open position page limit reached');
+      const rows = await indexedPages(readIndex, '/positions/' + address + '/pnl',
+        { user: wallet, status: 'open', page_size: 100 }, 'positions', 'positionAddress');
+      const positions = new Map(rows.map(row => {
+        if (row.isClosed !== false) throw new Error('Incomplete public open position');
+        return [row.positionAddress, { position: normalizePosition(row, pair, wallet, new Map(), now),
+          indexedAt: (row.updatedAt ?? row.createdAt ?? 0) * 1000 }];
+      }));
+      return { positions, pool: poolData(info, now) };
     },
   };
 }
@@ -134,7 +149,7 @@ export function publicStreamProviders(signal) {
 async function verifyStoredOpenings({ db, providers, logger, signal }, now) {
   const pending = db.prepare(`SELECT e.signature,e.position,json_extract(e.detail,'$.pool') AS pool,w.address AS wallet
     FROM public_activity_events e JOIN wallets w ON w.address=json_extract(e.detail,'$.wallet') AND w.is_blacklisted=0
-    WHERE json_extract(e.detail,'$.openingDepositUsd') IS NULL
+    WHERE coalesce(json_extract(e.detail,'$.kind'),'opened')='opened' AND json_extract(e.detail,'$.openingDepositUsd') IS NULL
       AND coalesce(json_extract(e.detail,'$.openingDepositCheckedAt'),0)<=?
     ORDER BY json_extract(e.detail,'$.openingDepositCheckedAt'),e.happened_at DESC LIMIT 12`).all(now - 15 * 60000);
   if (!pending.length) return;
@@ -162,18 +177,23 @@ async function verifyStoredOpenings({ db, providers, logger, signal }, now) {
 export async function refreshPublicMarket({ db, providers, logger, signal }, now = Date.now()) {
   const listed = await providers.marketPools();
   const pools = new Map(listed.map(row => [row.address, row]));
-  const tracked = db.prepare('SELECT DISTINCT pool FROM whale_deposits ORDER BY pool').pluck().all();
+  const tracked = db.prepare(`SELECT pool FROM whale_deposits UNION SELECT json_extract(detail,'$.pool') AS pool
+    FROM public_activity_events WHERE happened_at>=? ORDER BY pool`).pluck().all(now - 3600000).filter(isAddress);
   const rows = await parallel([...new Set([...pools.keys(), ...tracked])], 4, async address => {
     const raw = pools.get(address) ?? await providers.marketPool(address);
     if (!isAddress(raw.address) || raw.address !== address) throw new Error('Invalid Meteora market pool');
     return { raw, metrics: { ...poolData(raw, now),
-      volume5: await providers.volume5m(address, now).catch(() => null) } };
+      volume5: finite(raw.volume?.['5m']) ?? await providers.volume5m(address, now).catch(() => null) } };
   });
   signal?.throwIfAborted();
   const results = rows.flatMap(row => row.value ? [row.value] : []);
   if (!results.length) throw new Error('No market updates available');
   await verifyStoredOpenings({ db, providers, logger, signal }, now);
-  const pending = publicActivity(db).filter(event => event.alertMarket?.marketCapUsd == null);
+  const pending = db.prepare(`SELECT detail FROM public_activity_events
+    WHERE json_extract(detail,'$.alertMarket') IS NULL
+      AND coalesce(json_extract(detail,'$.marketCheckedAt'),0)<=?
+    ORDER BY coalesce(json_extract(detail,'$.marketCheckedAt'),0),happened_at DESC LIMIT 40`)
+    .pluck().all(now - 120000).map(JSON.parse);
   const metadata = new Map([...latestPools(db), ...results.map(row => row.metrics)].map(pool => [pool.address, pool]));
   const marketAddresses = [...new Set([...results.map(row => row.metrics.address), ...pending.map(event => event.pool)])];
   const markets = await providers.openingMarkets(marketAddresses.map(address => metadata.get(address)).filter(Boolean)).catch(error => {
@@ -193,7 +213,10 @@ export async function refreshPublicMarket({ db, providers, logger, signal }, now
     const categorize = db.prepare(`UPDATE public_activity_events SET detail=json_set(detail,'$.alertMarket',json(?))
       WHERE signature=? AND position=? AND (json_extract(detail,'$.alertMarket') IS NULL OR
         (json_extract(detail,'$.alertMarket.marketCapUsd') IS NULL AND json_extract(detail,'$.alertMarket.mint')=? AND ? IS NOT NULL))`);
+    const checked = db.prepare(`UPDATE public_activity_events SET detail=json_set(detail,'$.marketCheckedAt',?)
+      WHERE signature=? AND position=?`);
     for (const event of pending) {
+      checked.run(now, event.signature, event.position);
       const pool = metadata.get(event.pool);
       const market = markets?.get(event.pool) ?? (pool && classifyOpeningMarket(pool));
       if (market) categorize.run(JSON.stringify(market), event.signature, event.position, market.mint, market.marketCapUsd);
@@ -211,7 +234,7 @@ export async function refreshPublicMarket({ db, providers, logger, signal }, now
 
 function poolData(row, now) {
   const pool = normalizePool(row);
-  const token = row.token_x?.address === SOL ? row.token_y : row.token_x;
+  const token = pool.tokenMint === row.token_y?.address ? row.token_y : row.token_x;
   const p = finite(token?.price);
   const supply = finite(token?.total_supply);
   return { ...pool, fdv: p > 0 && supply > 0 ? p * supply : null, fdvSource: 'Meteora',
@@ -222,7 +245,7 @@ function distinctPools(rows, used, limit) {
   const mints = new Set();
   return rows.filter(row => {
     if (used.has(row.address)) return false;
-    const mint = row.token_x?.address === SOL ? row.token_y?.address : row.token_x?.address;
+    const mint = marketMint(row.token_x?.address, row.token_y?.address);
     if (!mint || mints.has(mint)) return false;
     mints.add(mint);
     return true;
@@ -262,14 +285,10 @@ async function samplePoolWhales(groups, now) {
   const candidates = await parallel(pairs, 6, async ({ group, pool, owner }) => {
     const pair = { poolAddress: pool.address, binStep: pool.pool_config?.bin_step, tokenX: pool.token_x?.symbol,
       tokenY: pool.token_y?.symbol, tokenXMint: pool.token_x?.address, tokenYMint: pool.token_y?.address };
-    const positions = [];
-    for (let page = 1; page <= 2; page++) {
-      const result = await get('/positions/' + pool.address + '/pnl', { user: owner, status: 'open', page, page_size: 100 });
-      const rows = result.positions.filter(row => row.isClosed === false && isAddress(row.positionAddress));
-      positions.push(...rows.map(row => normalizePosition(row, pair, owner, new Map(), now)));
-      if (!result.hasNext) break;
-    }
-    const unique = [...new Map(positions.map(row => [row.position_pubkey, row])).values()];
+    const positions = await indexedPages(get, '/positions/' + pool.address + '/pnl',
+      { user: owner, status: 'open', page_size: 100 }, 'positions', 'positionAddress');
+    const unique = positions.filter(row => row.isClosed === false)
+      .map(row => normalizePosition(row, pair, owner, new Map(), now));
     const total = unique.reduce((sum, row) => sum + (row.deposit_usd ?? 0), 0);
     return total > WHALE_DEPOSIT_USD ? { group, owner, total, positions: unique } : null;
   });
@@ -284,6 +303,7 @@ async function samplePoolWhales(groups, now) {
     }
   }
   return { wallets: [...wallets], pairs: pairs.length,
+    incomplete: accounts.some(row => row.error) || candidates.some(row => row.error),
     owners: [...new Set(available.flatMap(row => row.owners))],
     positions: candidates.flatMap(row => wallets.has(row.value?.owner) ? row.value.positions : []),
     groups: [...new Set(available.map(item => item.group))], pools: available.length };
@@ -316,7 +336,7 @@ export function normalizePosition(raw, pair, wallet, activity, now) {
   const priceHigh = finite(raw.maxPrice);
   const fees = [pnl?.unclaimedFeeTokenX, pnl?.unclaimedFeeTokenY].map(row => finite(row?.amountSol));
   return { position_pubkey: raw.positionAddress, wallet, pool: pair.poolAddress,
-    token_mint: pair.tokenXMint === SOL ? pair.tokenYMint : pair.tokenXMint,
+    token_mint: marketMint(pair.tokenXMint, pair.tokenYMint),
     pool_name: [pair.tokenX, pair.tokenY].filter(Boolean).join('–'),
     status: raw.isClosed ? 'closed' : 'open', opened_at: raw.createdAt ? raw.createdAt * 1000 : null,
     closed_at: raw.closedAt ? raw.closedAt * 1000 : null, lower_bin_id: finite(raw.lowerBinId),
@@ -334,22 +354,24 @@ export function normalizePosition(raw, pair, wallet, activity, now) {
 }
 
 async function walletPositions(address, activity, now) {
-  const query = { user: address, page: 1, page_size: 20 };
+  const query = { user: address, page_size: 50 };
+  let solPrice;
   const [open, closed] = await Promise.all([
-    get('/portfolio/open', query), get('/portfolio', { ...query, days_back: 30 }),
+    indexedPages(async (path, params) => {
+      const response = await get(path, params);
+      if (params.page === 1) solPrice = finite(response.solPrice);
+      return response;
+    }, '/portfolio/open', query, 'pools', 'poolAddress'),
+    indexedPages(get, '/portfolio', { ...query, days_back: 30 }, 'pools', 'poolAddress'),
   ]);
-  const pools = new Map([...open.pools, ...closed.pools.filter(row => !open.pools.some(pool => pool.poolAddress === row.poolAddress))]
-    .map(row => [row.poolAddress, row]));
-  const result = await parallel([...pools.values()].slice(0, 12), 5, async pair => {
-    const rows = [];
-    for (let page = 1; page <= 2; page++) {
-      const data = await get('/positions/' + pair.poolAddress + '/pnl', { user: address, page, page_size: 50 });
-      rows.push(...data.positions.map(row => normalizePosition(row, pair, address, activity, now)));
-      if (!data.hasNext) break;
-    }
-    return rows.filter(row => row.status === 'open' || row.closed_at >= now - 30 * DAY);
+  const pools = new Map([...closed, ...open].map(row => [row.poolAddress, row]));
+  const result = await parallel([...pools.values()], 3, async pair => {
+    const rows = await indexedPages(get, '/positions/' + pair.poolAddress + '/pnl',
+      { user: address, page_size: 100 }, 'positions', 'positionAddress');
+    return rows.map(row => normalizePosition(row, pair, address, activity, now))
+      .filter(row => row.status === 'open' || row.closed_at >= now - 30 * DAY);
   });
-  return { solPrice: finite(open.solPrice), positions: result.flatMap(row => row.value ?? []) };
+  return { solPrice, positions: result.flatMap(row => row.value ?? []), incomplete: result.some(row => row.error) };
 }
 
 async function qualifyingOpenings(positions, observed) {
@@ -368,7 +390,7 @@ async function qualifyingOpenings(positions, observed) {
     const initial = result.events?.find(event => event.eventType === 'add' && event.signature);
     if (!initial) return null;
     const amount = openingDepositUsd(result.events, initial.signature, row.position_pubkey, row.pool, row.wallet);
-    if (amount == null || amount < PUBLIC_OPENING_MIN_USD) return null;
+    if (amount == null) return null;
     const sampled = observed.get(row.position_pubkey);
     if (sampled?.signature === initial.signature && sampled.wallet === row.wallet && sampled.pool === row.pool) {
       return { ...sampled, depositUsd, openingDepositUsd: amount };
@@ -459,7 +481,8 @@ export async function refreshPublicSnapshot(db, { signal } = {}) {
     for (const event of openings) savePublicOpening(db, event);
   }).immediate();
   return { pools: allPools.size, wallets: wallets.length,
-    positions: positions.length, openings: openings.length, scannedPools: scan.pools, sampledPairs: scan.pairs, fallback };
+    positions: positions.length, openings: openings.length, scannedPools: scan.pools, sampledPairs: scan.pairs, fallback,
+    incomplete: scan.incomplete || fallback || portfolios.some(row => row.error || row.value?.incomplete) || details.some(row => row.error) };
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {

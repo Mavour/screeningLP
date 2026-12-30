@@ -1,11 +1,13 @@
 import pino from 'pino';
+import userSettings from '../../src/state/radarAlertFilters.store.js';
+import { refreshEarlyWatch } from './early-watch.js';
 import { config, finite } from './config.js';
 import { getMeta, openDb, setMeta } from './db.js';
 import { discoverPublicSmartLp, hasPendingSmartLpFavorites, publicHistoryProviders } from './discovery/public-leaderboard.js';
 import { summarize, verification } from './discovery/leaderboard.js';
 import { evaluateCohort } from './discovery/smart-lp.js';
 import { assertPublicDatabase, publicDatabasePath, publicStreamProviders, refreshPublicMarket, refreshPublicSnapshot } from './public-snapshot.js';
-import { pollPublicPools, processPublicInbox, publicLiquidityLogs, publicWatchPools, refreshPublicWallets } from './realtime/public-worker.js';
+import { pollPublicPools, processPublicInbox, publicLiquidityLogs, publicWatchAddresses, refreshPublicWallets } from './realtime/public-worker.js';
 import { watchActivity } from './realtime/watch.js';
 import { publicTelegramDelivery } from './notify/public-telegram.js';
 import { createProviders } from './clients/providers.js';
@@ -16,13 +18,14 @@ async function start() {
   if (process.env.MOCK === '1') throw new Error('Public Radar requires real public data');
   const minutes = finite(process.env.RADAR_PUBLIC_SNAPSHOT_MINUTES ?? 15);
   if (!(minutes >= 2)) throw new Error('RADAR_PUBLIC_SNAPSHOT_MINUTES must be at least 2');
+  userSettings.initialize();
   const db = openDb(publicDatabasePath());
   try { assertPublicDatabase(db); }
   catch (error) { db.close(); throw error; }
   const logger = pino({ level: process.env.RADAR_LOG_LEVEL || 'info' });
   const controller = new AbortController();
   const settings = config();
-  const ctx = { db, logger, signal: controller.signal, providers: publicStreamProviders(controller.signal),
+  const ctx = { db, logger, startedAt: Date.now() - 10 * 60000, signal: controller.signal, providers: publicStreamProviders(controller.signal),
     settings: { mock: false, webhookUrl: '', concurrency: 2 } };
   const smartContext = { db, logger, settings, publicMeteora: true, signal: controller.signal,
     providers: publicHistoryProviders(settings, logger, controller.signal, ctx.providers) };
@@ -46,8 +49,8 @@ async function start() {
   let rotation = 0;
   const heartbeat = () => setMeta(db, 'public_worker_heartbeat', Date.now());
   const watcher = watchActivity(ctx, {
-    addresses: () => publicWatchPools(db), accepts: publicLiquidityLogs,
-    cursorPrefix: 'public-ws', pageSize: 8, pageLimit: 2, bounded: true,
+    addresses: () => publicWatchAddresses(db), accepts: publicLiquidityLogs,
+    cursorPrefix: 'radar-v2', durable: true,
     state(value, size) {
       if (value !== stream && value === 'connected') logger.info({ pools: size }, 'Public Solana WebSocket connected');
       stream = value;
@@ -80,6 +83,7 @@ async function start() {
     heartbeat();
     await watcher.sync();
   });
+  schedule('Early Watch', 120000, () => refreshEarlyWatch(ctx), 0);
   schedule('confirmed transactions', 250, () => processPublicInbox(ctx));
   schedule('tracked wallet refresh', 120000, () => refreshPublicWallets(ctx), 3000);
   schedule('Meteora market refresh', 120000, async () => {
@@ -92,12 +96,11 @@ async function start() {
   const telegram = publicTelegramDelivery(db, logger, process.env, controller.signal);
   if (telegram) schedule('public Telegram delivery', 5000, telegram);
   schedule('fallback polling', 20000, async () => {
-    if (stream === 'connected') return;
-    const pools = publicWatchPools(db);
+    const pools = publicWatchAddresses(db);
     if (!pools.length) return;
     const sampled = Array.from({ length: Math.min(4, pools.length) }, (_, i) => pools[(rotation + i) % pools.length]);
     rotation = (rotation + sampled.length) % pools.length;
-    if (await pollPublicPools(ctx, sampled)) setMeta(db, 'public_last_poll_at', Date.now());
+    if (await pollPublicPools(ctx, sampled) === sampled.length) setMeta(db, 'public_last_poll_at', Date.now());
   }, 7000);
   schedule('automatic wallet discovery', minutes * 60000, async () => {
     setMeta(db, 'public_scan_started_at', Date.now());
@@ -105,7 +108,7 @@ async function start() {
     try {
       const result = await refreshPublicSnapshot(db, { signal: controller.signal });
       logger.info(result, 'Public wallet discovery completed');
-      setMeta(db, 'public_scan_state', 'complete');
+      setMeta(db, 'public_scan_state', result.incomplete ? 'partial' : 'complete');
       setMeta(db, 'public_scan_completed_at', Date.now());
       if (!stopping) await watcher.sync();
     } catch (error) {

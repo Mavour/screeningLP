@@ -139,9 +139,23 @@ function renderRadarFilters(chatId, messageId, filters = radarAlertFilters.load(
     "DEGEN · Market cap &lt; US$10 juta",
     "SEMI · Market cap US$10–50 juta",
     "SAVE · Market cap &gt; US$50 juta atau aset mayor",
-  ].join("\n"), [radarAlertFilters.TIERS.map(tier => ({
+  ].join("\n"), [radarAlertFilters.TIERS.filter(tier => tier !== "FAVORITE").map(tier => ({
     text: `${tier} ${filters[tier].enabled ? "ON" : "OFF"}`, callback_data: `radar-filter:${tier}`,
-  })), ...backMenu()], messageId);
+  })), [{ text: "Favorit " + (filters.FAVORITE?.enabled ? "ON" : "OFF"), callback_data: "radar-filter:FAVORITE" }],
+  ...radarAlertFilters.TIERS.map(tier => [
+    { text: tier + " min $" + (filters[tier]?.minDepositUsd ?? 2000), callback_data: "radar-min:" + tier },
+    { text: "Reset", callback_data: "radar-reset:" + tier },
+  ]), [{ text: "Early Watch", callback_data: "radar-early" }, { text: "Smart Wallets", callback_data: "radar-wallet" }], ...backMenu()], messageId);
+}
+
+function renderRadarParameters(chatId, messageId, group) {
+  const title = group === "early" ? "Early Watch" : "Smart Wallets";
+  const parameters = radarAlertFilters.loadConfig()[group];
+  return telegram.show(chatId, "<b>" + title + "</b>", [
+    ...Object.entries(parameters).map(([key, value]) => [{ text: key + " · " + value, callback_data: "radar-" + group + ":" + key }]),
+    [{ text: "Reset " + title, callback_data: "radar-reset:" + group }],
+    ...backMenu(),
+  ], messageId);
 }
 
 async function renderStatus(chatId, messageId) {
@@ -175,7 +189,7 @@ async function renderCategory(chatId, cat, messageId) {
   const keyboard = Object.entries(items).map(([key, meta]) => [
     { text: `${meta.label}  ·  ${formatVal(config[key])}`, callback_data: `ind:${key}` },
   ]);
-  keyboard.push([{ text: "« Menu", callback_data: "menu" }]);
+  keyboard.push([{ text: "Reset " + cat, callback_data: "established-reset:" + cat }], [{ text: "« Menu", callback_data: "menu" }]);
   await telegram.show(chatId, `<b>${cat}</b>\nTap nilai untuk mengubah.`, keyboard, messageId);
 }
 
@@ -268,6 +282,17 @@ async function handleCallback(query) {
     if (data === "status") return renderStatus(chatId, messageId);
     if (data === "radar-web") return renderRadarWeb(chatId, messageId);
     if (data === "radar-filters") return await renderRadarFilters(chatId, messageId);
+    if (["radar-early", "radar-wallet"].includes(data)) return renderRadarParameters(chatId, messageId, data.slice(6));
+    if (data.startsWith("radar-reset:")) {
+      const group = data.split(":")[1];
+      radarAlertFilters.reset(group);
+      return ["early", "wallet"].includes(group) ? renderRadarParameters(chatId, messageId, group) : renderRadarFilters(chatId, messageId);
+    }
+    if (data.startsWith("radar-min:") || data.startsWith("radar-early:") || data.startsWith("radar-wallet:")) {
+      const [type, key] = data.split(":");
+      pendingInput.set(chatId, { type, key });
+      return telegram.show(chatId, "Kirim angka untuk " + escapeHtml(key), backMenu(), messageId);
+    }
     if (data.startsWith("radar-filter:")) {
       const tier = data.slice("radar-filter:".length);
       if (!radarAlertFilters.TIERS.includes(tier)) return;
@@ -302,6 +327,12 @@ async function handleCallback(query) {
       return;
     }
 
+    if (data.startsWith("established-reset:")) {
+      const group = data.split(":")[1];
+      if (!Object.hasOwn(MENU, group)) return;
+      radarAlertFilters.reset(group);
+      return renderCategory(chatId, group, messageId);
+    }
     if (data.startsWith("cat:")) {
       return renderCategory(chatId, data.slice(4), messageId);
     }
@@ -422,6 +453,18 @@ async function handlePlain(msg) {
       return;
     }
 
+    if (pending.type === "radar-min") {
+      radarAlertFilters.setMinimum(pending.key, msg.text);
+      return await renderRadarFilters(chatId);
+    }
+    if (pending.type === "radar-early") {
+      radarAlertFilters.setEarly(pending.key, msg.text);
+      return await renderRadarParameters(chatId, undefined, "early");
+    }
+    if (pending.type === "radar-wallet") {
+      radarAlertFilters.setWallet(pending.key, msg.text);
+      return await renderRadarParameters(chatId, undefined, "wallet");
+    }
     if (pending.type === "number") {
       const meta = findMeta(pending.key);
       const value = coerce(meta, msg.text.trim());

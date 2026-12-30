@@ -1,3 +1,4 @@
+import userSettings from '../../../src/state/radarAlertFilters.store.js';
 import { DAY, SOL, finite } from '../config.js';
 import { parallel } from '../clients/http.js';
 
@@ -64,7 +65,7 @@ async function auditPosition(providers, wallet, row, indexed, tokens) {
       tx.transaction.signatures?.[0] !== signature) return null;
     fees.set(signature, payerAddress === wallet ? tx.meta.fee / 1e9 : 0);
   }
-  return { at: row.closed_at, excess: measured.excess, fees };
+  return { at: row.closed_at, pnl: row.pnl_sol, excess: measured.excess, fees };
 }
 
 export function evaluateEvidence(positions, open, start, options) {
@@ -86,14 +87,26 @@ export function evaluateEvidence(positions, open, start, options) {
     const week = Math.floor((row.at - start) / (7 * DAY));
     weeks.set(week, (weeks.get(week) ?? 0) + gain);
   }
+  let peak = 0;
+  let running = 0;
+  let realizedDrawdownSol = 0;
+  for (const row of [...positions].sort((a, b) => a.at - b.at)) {
+    if (!Number.isFinite(row.pnl)) continue;
+    const fee = [...row.fees].reduce((sum, [signature, cost]) => sum + cost / sharedFees.get(signature), 0);
+    running += row.pnl - fee;
+    peak = Math.max(peak, running);
+    realizedDrawdownSol = Math.max(realizedDrawdownSol, peak - running);
+  }
   const positiveWeeks = [...weeks.values()].filter(value => value > 0).length;
   const largestShare = winningExcess.length ? Math.max(...winningExcess) / winningExcess.reduce((a, b) => a + b, 0) : 1;
-  return { passed: netExcess > 0 && options.closedPnl - gas + openLoss > 0 && positiveWeeks >= 3 &&
-      largestShare <= options.concentration, netExcess, openLoss, positiveWeeks, gas, largestShare };
+  return { passed: netExcess > 0 && options.closedPnl - gas + openLoss > 0 && positiveWeeks >= (options.minPositiveWeeks ?? 3) &&
+      largestShare <= options.concentration, netExcess, openLoss, positiveWeeks, gas, largestShare,
+    realizedDrawdownSol: positions.every(row => Number.isFinite(row.pnl)) ? realizedDrawdownSol : null };
 }
 
 export async function evaluateCohort(ctx, summarize, verification, now = Date.now()) {
   const { db, settings, providers, logger } = ctx;
+  const quality = userSettings.loadConfig().wallet;
   db.prepare(`UPDATE smart_lp_evaluations SET status='inconclusive'
     WHERE status='insufficient' AND ends_at<?`).run(now - 7 * DAY);
   const due = db.prepare(`SELECT e.* FROM smart_lp_evaluations e JOIN wallets w ON w.address=e.wallet
@@ -156,10 +169,16 @@ export async function evaluateCohort(ctx, summarize, verification, now = Date.no
         return;
       }
       const result = evaluateEvidence(measured, openExposure, cohort.starts_at,
-        { closedPnl: stats.pnl, concentration: settings.concentration });
-      record(result.passed ? 'verified' : 'not_qualified', {
-        ...result, observed: stats.count, matched: indexed.size, benchmarked: measured.length,
-        closedPnl: stats.pnl, openMarkedAt: now,
+        { closedPnl: stats.pnl, concentration: settings.concentration, minPositiveWeeks: quality.minPositiveWeeks });
+      const netPnl = stats.pnl - result.gas + result.openLoss;
+      const roi = netPnl / (stats.size * stats.count);
+      const drawdown = quality.maxRealizedDrawdownSol === 0 || (result.realizedDrawdownSol != null &&
+        result.realizedDrawdownSol <= quality.maxRealizedDrawdownSol);
+      const passed = result.passed && roi * 100 >= quality.minNetRoiPct && stats.winRate * 100 >= quality.minWinRatePct && drawdown;
+      record(passed ? 'verified' : 'not_qualified', {
+        ...result, passed, observed: stats.count, matched: indexed.size, benchmarked: measured.length,
+        closedPnl: stats.pnl, netPnl, roi,
+        winRate: stats.winRate, openMarkedAt: now,
         source: ctx.publicMeteora ? 'Meteora + Solana RPC' : 'LP Agent + Meteora + Solana RPC',
       });
     } catch (error) {
@@ -171,7 +190,7 @@ export async function evaluateCohort(ctx, summarize, verification, now = Date.no
 
 export function smartLpStatus(db, wallet, now = Date.now()) {
   const newest = db.prepare(`SELECT * FROM smart_lp_evaluations WHERE wallet=? ORDER BY starts_at DESC LIMIT 1`).get(wallet);
-  if (!newest) return { status: 'candidate' };
+  if (!newest) return { status: 'observed' };
   if (newest.cohort === 'comparison') return { ...newest, status: 'comparison' };
   const verified = db.prepare(`SELECT * FROM smart_lp_evaluations WHERE wallet=? AND cohort='candidate' AND status='verified'
     AND ends_at + (ends_at-starts_at)>? ORDER BY ends_at DESC LIMIT 1`).get(wallet, now);

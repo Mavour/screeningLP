@@ -1,0 +1,189 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import anchor from '@coral-xyz/anchor';
+import bcrypt from 'bcryptjs';
+import bs58 from 'bs58';
+import { afterEach, expect, it, vi } from 'vitest';
+import filters from '../../src/state/radarAlertFilters.store.js';
+import { normalizePool } from '../../src/services/meteora.service.js';
+import { config, SOL } from '../src/config.js';
+import { mockProviders, mockTransaction, mockPool, mockPosition, mockSignature, mockWallet } from '../src/clients/mock.js';
+import { openDb, getMeta, setMeta, savePublicOpening, touchWallet } from '../src/db.js';
+import { earlyAssessment, refreshEarlyWatch } from '../src/early-watch.js';
+import { feedEvents } from '../src/feed.js';
+import { publicTelegramDelivery } from '../src/notify/public-telegram.js';
+import { catchUp } from '../src/realtime/catch-up.js';
+import { processPublicInbox, publicWatchAddresses } from '../src/realtime/public-worker.js';
+import { IDL, PROGRAM } from '../src/strategy/instructions.js';
+import { enqueue } from '../src/realtime/worker.js';
+import { createWeb } from '../src/web/server.js';
+
+const log = { info() {}, warn() {} };
+const signature = n => bs58.encode(Buffer.alloc(64, n));
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+it('keeps the saved cursor on a provider failure, resumes a burst after restart and deduplicates overlapping sources', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'smart-whale-'));
+  const path = join(dir, 'radar.sqlite');
+  let db = openDb(path);
+  const key = 'cursor:' + mockWallet;
+  const history = Array.from({ length: 29 }, (_, i) => ({ signature: signature(i + 1) }));
+  let failing = true;
+  const providers = { signatures: async (_address, { before, limit }) => {
+    if (before && failing) throw Error('RPC unavailable');
+    const offset = before ? history.findIndex(row => row.signature === before) + 1 : 0;
+    return history.slice(offset, offset + limit);
+  } };
+  try {
+    setMeta(db, key, signature(29));
+    await expect(catchUp({ db, providers }, mockWallet, key, { pageSize: 8, attribute: true })).rejects.toThrow('RPC unavailable');
+    expect(getMeta(db, key)).toBe(signature(29));
+    db.close();
+    db = openDb(path);
+    failing = false;
+    const ctx = { db, providers };
+    await Promise.all([catchUp(ctx, mockWallet, key, { pageSize: 8, attribute: true }),
+      catchUp(ctx, mockWallet, key, { pageSize: 8, attribute: true })]);
+    enqueue(db, [signature(1)], Date.now(), mockPool);
+    expect(getMeta(db, key)).toBe(signature(1));
+    expect(db.prepare('SELECT count(*) FROM event_inbox').pluck().get()).toBe(28);
+    expect(db.prepare('SELECT count(*) FROM public_inbox_sources WHERE signature=?').pluck().get(signature(1))).toBe(2);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('tracks a new favorite across an unsampled pool and retains a deposit after the indexed position closed', async () => {
+  const db = openDb(':memory:');
+  const now = Date.now();
+  try {
+    touchWallet(db, mockWallet, now);
+    db.prepare('UPDATE wallets SET is_favorite=1 WHERE address=?').run(mockWallet);
+    expect(publicWatchAddresses(db)).toContain(mockWallet);
+    const providers = mockProviders(now);
+    providers.openPoolPositions = async () => ({ positions: new Map(), pool: null });
+    providers.positionAdds = async () => [{ eventType: 'add', signature: mockSignature, positionAddress: mockPosition,
+      poolAddress: mockPool, userAddress: mockWallet, ixIndex: 0, totalUsd: 500 }];
+    enqueue(db, [mockSignature], now, mockWallet);
+    await processPublicInbox({ db, providers, logger: log }, []);
+    expect(feedEvents(db).events).toMatchObject([{ value: 500, kind: 'opened', favorite: true }]);
+    expect(db.prepare('SELECT done_at FROM event_inbox').pluck().get()).toBeGreaterThan(0);
+  } finally { db.close(); }
+});
+
+it('keeps deposits below the threshold, re-filters them without a re-scan and only marks confirmed Telegram sends', async () => {
+  const db = openDb(':memory:');
+  const now = Date.now();
+  const rules = { DEGEN: { enabled: true, enabledAt: 0, minDepositUsd: 2000 } };
+  vi.spyOn(filters, 'load').mockReturnValue(rules);
+  const send = vi.fn().mockResolvedValueOnce(new Response('{"ok":false}'))
+    .mockResolvedValueOnce(new Response('{"ok":true}'));
+  vi.stubGlobal('fetch', send);
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+  try {
+    touchWallet(db, mockWallet, now);
+    setMeta(db, 'public_telegram_since', now - 1000);
+    const deliver = publicTelegramDelivery(db, log, { RADAR_PUBLIC_TELEGRAM: '1', TELEGRAM_BOT_TOKEN: 'fake', RADAR_CHAT_ID: '42' });
+    savePublicOpening(db, { position: mockPosition, signature: mockSignature, timestamp: now,
+      wallet: mockWallet, pool: mockPool, kind: 'opened', openingDepositUsd: 500,
+      alertMarket: { tier: 'DEGEN', mint: mockPosition } });
+    await deliver();
+    expect(send).not.toHaveBeenCalled();
+    expect(feedEvents(db).events[0]).toMatchObject({ status: 'skipped', value: 500 });
+    rules.DEGEN.minDepositUsd = 500;
+    await deliver();
+    expect(feedEvents(db).events[0]).toMatchObject({ status: 'pending', sentAt: null, attempts: 1 });
+    clock.mockReturnValue(now + 4000);
+    await deliver();
+    await deliver();
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(send.mock.calls[1][1].body).text).toContain('US$500');
+    expect(feedEvents(db).events[0]).toMatchObject({ status: 'sent' });
+  } finally { db.close(); }
+});
+
+it('uses the non-quote mint and keeps discovery windows separated while applying the early volume OR', async () => {
+  const raw = { pool_address: mockPool, pool_type: 'dlmm', name: 'TOKEN', tvl: 5000, fee: 15, volume: 1100,
+    volume_change_pct: 15, unique_traders: 30, pool_created_at: Date.now() - 3600000, is_blacklisted: false,
+    token_x: { address: SOL, organic_score: 99, dev_balance_pct: 90 },
+    token_y: { address: mockPosition, organic_score: 80, dev_balance_pct: 0, created_at: Date.now() - 3600000 } };
+  expect(normalizePool({ ...raw, discoveryTimeframe: '5m' })).toMatchObject({
+    volume24h: null, organicScore: 80, devBalancePct: 0,
+  });
+  const db = openDb(':memory:');
+  try {
+    const calls = [];
+    await refreshEarlyWatch({ db }, Date.now(), async ({ timeframe }) => {
+      calls.push(timeframe);
+      return { data: timeframe === '5m' ? [raw] : [] };
+    });
+    expect(calls.sort()).toEqual(['1h', '5m']);
+    const [event] = JSON.parse(getMeta(db, 'early_watch'));
+    expect(earlyAssessment(event, filters.earlyDefaults)).toMatchObject({
+      baseline: true, early: true, momentum: true, security: 'UNKNOWN', confluenceReady: false,
+    });
+    await expect(refreshEarlyWatch({ db }, Date.now(), async () => { throw Error('discovery unavailable'); })).rejects.toThrow();
+    expect(getMeta(db, 'early_watch_state')).toBe('failed');
+    expect(JSON.parse(getMeta(db, 'early_watch'))).toHaveLength(1);
+  } finally { db.close(); }
+});
+
+it('filters and paginates authenticated History past 200 events', async () => {
+  const db = openDb(':memory:');
+  const now = Date.now();
+  setMeta(db, 'public_snapshot_at', now);
+  touchWallet(db, mockWallet, now);
+  for (let i = 1; i <= 220; i++) savePublicOpening(db, { position: mockPosition,
+    signature: signature(i), timestamp: now - i, wallet: mockWallet,
+    pool: mockPool, openingDepositUsd: 500, alertMarket: { tier: 'DEGEN', mint: mockPosition } });
+  const app = createWeb({ db, settings: { ...config({ MOCK: '1' }), webPassword: await bcrypt.hash('private', 4) } });
+  const headers = { authorization: 'Basic ' + Buffer.from('mock:private').toString('base64') };
+  try {
+    const path = '/web/alerts?wallet=' + mockWallet + '&pool=' + mockPool + '&mint=' + mockPosition + '&tier=DEGEN&page=10';
+    expect((await app.inject({ url: path })).statusCode).toBe(401);
+    const page = await app.inject({ url: path, headers });
+    expect(page.body).toContain('220 events · Page 10 of 10');
+    expect(page.body).toContain(signature(220));
+    const empty = await app.inject({ url: path.replace('DEGEN', 'SAVE'), headers });
+    expect(empty.body).toContain('0 events');
+    expect(empty.body).not.toContain('data-event=');
+    expect((await app.inject({ url: '/web/settings', method: 'POST', headers, payload: { action: 'reset' } })).statusCode).toBe(403);
+  } finally {
+    await app.close();
+    db.close();
+  }
+});
+
+it('replays add, remove and close in one confirmed transaction with separate transfer evidence', async () => {
+  const db = openDb(':memory:');
+  const now = Date.now();
+  try {
+    const tx = mockTransaction(now);
+    const coder = new anchor.BorshInstructionCoder(IDL);
+    const instructions = tx.transaction.message.instructions;
+    const liquidity = instructions[1];
+    const previous = IDL.instructions.find(row => row.name === 'add_liquidity_by_strategy');
+    const keys = Object.fromEntries(previous.accounts.map((row, i) => [row.name, liquidity.accounts[i]]));
+    for (const name of ['remove_all_liquidity', 'close_position']) {
+      const spec = IDL.instructions.find(row => row.name === name);
+      instructions.push({ programId: PROGRAM, data: bs58.encode(coder.encode(name, {})),
+        accounts: spec.accounts.map(row => keys[row.name] ?? mockWallet) });
+    }
+    const withdrawal = structuredClone(tx.meta.innerInstructions[0].instructions[0]);
+    const transfer = withdrawal.parsed.info;
+    [transfer.source, transfer.destination] = [transfer.destination, transfer.source];
+    tx.meta.innerInstructions.push({ index: 2, instructions: [withdrawal] });
+    const event = { positionAddress: mockPosition, signature: mockSignature, poolAddress: mockPool,
+      userAddress: mockWallet, ixIndex: 0 };
+    const providers = { transaction: async () => tx,
+      positionAdds: async () => [{ ...event, eventType: 'add', totalUsd: 750 }],
+      positionRemoves: async () => [{ ...event, eventType: 'remove', totalUsd: 710 }],
+      openPoolPositions: async () => ({ positions: new Map(), pool: null }) };
+    enqueue(db, [mockSignature], now, mockPool);
+    await processPublicInbox({ db, providers, logger: log }, [mockPool]);
+    expect(feedEvents(db).events).toMatchObject([{ kind: 'opened', closed: true, value: 750, removedUsd: 710,
+      transfers: [{ mint: SOL }], withdrawalTransfers: [{ mint: SOL }] }]);
+  } finally { db.close(); }
+});

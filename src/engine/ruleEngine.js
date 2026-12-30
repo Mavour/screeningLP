@@ -28,7 +28,7 @@ function evaluate(token, config) {
   if (token.devBalancePct != null && token.devBalancePct > config.maxDevBalancePct) {
     return reject(`Creator still holds ${token.devBalancePct.toFixed(4)}%`);
   }
-  if (token.volume24h < config.minVolume24hUsd) {
+  if (config.minVolume24hUsd > 0 && !(token.volume24h >= config.minVolume24hUsd)) {
     return reject(`24h volume ${token.volume24h} < ${config.minVolume24hUsd}`);
   }
   if (token.tvl < config.minTvlUsd) {
