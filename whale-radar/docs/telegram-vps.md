@@ -47,6 +47,8 @@ Early Watch memilih pool dengan aktivitas smart whale dan usia yang memenuhi pen
 
 Gunakan `npm --prefix whale-radar run check:wallet -- "$WALLET" month` untuk rekonsiliasi posisi closed Meteora dan LP Agent. Masukkan alamat wallet lengkap dan gunakan `LP_AGENT_API_KEY` yang sudah terpasang. Hasil menyertakan posisi yang hanya ditemukan satu provider, jumlah win/loss/breakeven, coverage, dan perbandingan SOL dengan rumus yang sama pada posisi yang cocok.
 
+Worker live memerlukan `LP_AGENT_API_KEY` untuk mengaktifkan status Historically Qualified dan Verified. Setelah restart, wallet yang sebelumnya ranked atau verified mendapat prioritas verifikasi ulang. Radar menahan status smart bila cakupan posisi closed berbeda, data harga tidak lengkap, salah satu sumber rugi, atau selisih win rate melebihi 10 poin persentase. Riwayat evaluasi dan watchlist tetap tersimpan.
+
 DLMM Pro kini dikenali melalui instruksi dan event CPI SDK resmi yang cocok dengan pool, posisi, akun NFT, dan event authority. Histori menampilkan lifecycle dan transfer token tanpa mengisi USD dari harga saat ini. Belum ada jalur valuasi transaksi USD Pro yang divalidasi untuk alert deposit.
 
 ## Buka dashboard melalui IP dan port

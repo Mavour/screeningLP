@@ -6,9 +6,9 @@ import { createProviders } from '../clients/providers.js';
 import { getMeta, leaderboard, replaceLeaderboard, savePublicPosition, setMeta, touchWallet } from '../db.js';
 import { normalizePosition } from '../public-snapshot.js';
 import { isAddress } from '../strategy/instructions.js';
-import { enrollWallets } from './leaderboard.js';
+import { enrollWallets, verification } from './leaderboard.js';
 import { historicalStatus, smartLpStatus } from './smart-lp.js';
-import { closedPerformance } from './performance.js';
+import { closedPerformance, historicalFailures } from './performance.js';
 
 const endpoint = 'https://dlmm.datapi.meteora.ag';
 const emptyActivity = new Map();
@@ -72,22 +72,54 @@ export function publicHistoryProviders(settings, logger, signal, stream) {
     openPositions: wallet => positions(wallet, 'open'), candles, positionEvents, transaction: stream.transaction };
 }
 
-export async function discoverPublicSmartLp({ db, settings, providers, logger, signal }, now = Date.now()) {
+async function reviewHistory(reference, wallet, positions, stats, rules, tolerance) {
+  if (historicalFailures(stats, rules).length) return { status: 'not_qualified' };
+  if (!reference) return { status: 'insufficient', reason: 'LP Agent cross-check unavailable' };
+  const { start, end } = stats;
+  try {
+    const other = (await reference(wallet, start)).filter(row => row.closed_at >= start && row.closed_at < end);
+    const referenceStats = closedPerformance(other, start, end);
+    const key = row => row.pool + ':' + row.position_pubkey + ':' + row.closed_at;
+    const indexed = new Map(other.map(row => [key(row), row.pnl_sol]));
+    const matches = positions.filter(row => row.closed_at >= start && row.closed_at < end)
+      .filter(row => Number.isFinite(indexed.get(key(row)))).map(row => [row.pnl_sol, indexed.get(key(row))]);
+    const coverage = { meteora: stats.count, lpAgent: referenceStats.count, matched: matches.length };
+    if (referenceStats.netSol < 0 || stats.netSol <= 0) {
+      return { status: 'not_qualified', reason: 'Negative PnL in at least one provider', coverage };
+    }
+    if (matches.length !== stats.count || matches.length !== referenceStats.count ||
+        referenceStats.unpriced || referenceStats.usdUnpriced) {
+      return { status: 'insufficient', reason: 'Closed-position coverage differs between providers', coverage };
+    }
+    if (historicalFailures(referenceStats, rules).length || Math.abs(stats.winRate - referenceStats.winRate) > 0.10 ||
+        verification(matches, stats.count, tolerance) !== 'matched') {
+      return { status: 'not_qualified', reason: 'Historical performance differs between providers', coverage };
+    }
+    return { status: 'matched', coverage };
+  } catch {
+    return { status: 'insufficient', reason: 'LP Agent cross-check unavailable' };
+  }
+}
+
+export async function discoverPublicSmartLp({ db, settings, providers, referenceClosedPositions, logger, signal }, now = Date.now()) {
   const sampled = JSON.parse(getMeta(db, 'public_sample_owners') ?? '[]');
   const favorites = new Set(favoriteWallets(db).map(row => row.address));
   const profileSeeds = db.prepare(`SELECT address FROM wallets WHERE current_rank IS NOT NULL
-    UNION SELECT wallet AS address FROM whale_deposits`).all().map(row => row.address);
+    UNION SELECT wallet AS address FROM smart_lp_evaluations WHERE status='verified'
+    UNION SELECT wallet AS address FROM whale_deposits`).pluck().all();
   const blocked = new Set(db.prepare('SELECT address FROM wallets WHERE is_blacklisted=1').pluck().all());
   const early = new Set(earlyPools(db, now).filter(pool => pool.early && pool.security !== 'REJECT').map(pool => pool.address));
   const signals = db.prepare(`SELECT json_extract(detail,'$.wallet') AS wallet,json_extract(detail,'$.pool') AS pool
     FROM public_activity_events WHERE happened_at>=? AND json_extract(detail,'$.openingDepositUsd')>0
     ORDER BY happened_at DESC`).all(now - DAY).filter(row => early.has(row.pool)).map(row => row.wallet);
   const owners = db.prepare(`SELECT address FROM wallets WHERE is_blacklisted=0`).pluck().all();
-  const checked = new Map(db.prepare(`SELECT substr(key,12) AS address, json_extract(value,'$.at') AS at
-    FROM metadata WHERE key LIKE 'historical:%'`).all().map(row => [row.address, row.at]));
+  const checked = new Map(db.prepare(`SELECT substr(key,12) AS address, json_extract(value,'$.at') AS at,
+    json_type(value,'$.review') AS review FROM metadata WHERE key LIKE 'historical:%'`).all().map(row => [row.address, row]));
+  const priority = new Set(profileSeeds.filter(wallet => !checked.get(wallet)?.review));
   const candidates = [...new Set([...favorites, ...signals, ...profileSeeds, ...sampled, ...owners])]
     .filter(address => isAddress(address) && !blocked.has(address))
-    .sort((a, b) => (checked.get(a) ?? 0) - (checked.get(b) ?? 0)).slice(0, settings.candidates);
+    .sort((a, b) => Number(priority.has(b)) - Number(priority.has(a)) ||
+      (checked.get(a)?.at ?? 0) - (checked.get(b)?.at ?? 0)).slice(0, settings.candidates);
   if (!candidates.length) return;
   const source = 'Meteora DLMM Data API';
   const health = { source, windowDays: settings.windowDays, minClosed: settings.minClosed,
@@ -100,8 +132,10 @@ export async function discoverPublicSmartLp({ db, settings, providers, logger, s
     try {
       const positions = await providers.closedPositions(wallet, Math.min(start, now - 90 * DAY));
       const stats = closedPerformance(positions, start, now + 1);
+      const review = referenceClosedPositions === undefined ? undefined :
+        await reviewHistory(referenceClosedPositions, wallet, positions, stats, rules, settings.pnlTolerance);
       progress.measured++;
-      return { positions, stats };
+      return { positions, stats, review };
     } catch (error) {
       progress.incomplete++;
       throw error;
@@ -123,7 +157,7 @@ export async function discoverPublicSmartLp({ db, settings, providers, logger, s
       const previous = JSON.parse(getMeta(db, 'historical:' + address) ?? 'null');
       touchWallet(db, address, now);
       setMeta(db, 'historical:' + address, JSON.stringify(result.error ?
-        { ...previous, at: now, error: true } : { at: now, stats: result.value.stats }));
+        { ...previous, at: now, error: true } : { at: now, stats: result.value.stats, review: result.value.review }));
       if (result.value) for (const position of result.value.positions) savePublicPosition(db, { ...position, last_checked_at: now });
       if (favorites.has(address) && currentFavorites.has(address)) {
         const state = historicalStatus(db, address, rules, now);

@@ -27,9 +27,12 @@ async function start() {
   const settings = config();
   const ctx = { db, logger, startedAt: Date.now() - 10 * 60000, signal: controller.signal, providers: publicStreamProviders(controller.signal),
     settings: { mock: false, webhookUrl: '', concurrency: 2 } };
+  const reference = settings.lpKey ? createProviders(settings, logger, controller.signal) : null;
+  setMeta(db, 'public_history_cross_check_required', '1');
   const smartContext = { db, logger, settings, publicMeteora: true, signal: controller.signal,
     providers: publicHistoryProviders(settings, logger, controller.signal, ctx.providers),
-    referenceOpenPositions: settings.lpKey ? createProviders(settings, logger, controller.signal).openPositions : null };
+    referenceOpenPositions: reference?.openPositions,
+    referenceClosedPositions: reference?.closedPositions ?? null };
   let web;
   if (process.argv.includes('--web') && settings.web) {
     try {

@@ -192,6 +192,10 @@ export function smartLpStatus(db, wallet, now = Date.now()) {
   const newest = db.prepare(`SELECT * FROM smart_lp_evaluations WHERE wallet=? ORDER BY starts_at DESC LIMIT 1`).get(wallet);
   if (!newest) return { status: 'observed' };
   if (newest.cohort === 'comparison') return { ...newest, status: 'comparison' };
+  if (getMeta(db, 'public_history_cross_check_required') === '1') {
+    const state = historicalStatus(db, wallet, userSettings.loadConfig().wallet, now);
+    if (!state.qualified) return { ...newest, status: state.review?.status === 'not_qualified' ? 'not_qualified' : 'insufficient' };
+  }
   const verified = db.prepare(`SELECT * FROM smart_lp_evaluations WHERE wallet=? AND cohort='candidate' AND status='verified'
     AND ends_at + (ends_at-starts_at)>? ORDER BY ends_at DESC LIMIT 1`).get(wallet, now);
   if (verified && (newest.status === 'pending' || newest.ends_at <= verified.ends_at)) return { ...verified, status: 'verified' };
@@ -204,6 +208,10 @@ export function historicalStatus(db, wallet, rules, now = Date.now()) {
   if (!record) return { qualified: false, reasons: ['History not screened'] };
   const stale = now - record.at > 7 * DAY;
   const reasons = record.stats ? historicalFailures(record.stats, rules) : [];
+  if (getMeta(db, 'public_history_cross_check_required') === '1' && record.review?.status !== 'matched' &&
+      (record.review?.reason || !reasons.length)) {
+    reasons.push(record.review?.reason ?? 'LP Agent cross-check pending');
+  }
   if (record.error || stale) reasons.unshift(stale ? 'History is stale' : 'History unavailable · retry queued');
   return { ...record, qualified: !reasons.length && Boolean(record.stats), reasons };
 }

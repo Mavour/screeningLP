@@ -785,6 +785,27 @@ describe('dashboard and intelligence', () => {
     expect(dorm.json().metrics.whaleRadar.smartLp.wallets).toMatchObject([{ rank: 1, wallet: mockWallet, status: 'pending' }]);
   });
 
+  it('holds an old verification and a new promotion until closed history agrees across providers', async () => {
+    const ctx = fixture();
+    multiTokenHistory(ctx);
+    await discover(ctx, ctx.now - DAY);
+    ctx.db.prepare("UPDATE smart_lp_evaluations SET status='verified' WHERE wallet=?").run(mockWallet);
+    setMeta(ctx.db, 'public_history_cross_check_required', '1');
+    expect(smartLpStatus(ctx.db, mockWallet, ctx.now).status).toBe('insufficient');
+    const rows = await ctx.providers.closedPositions(mockWallet);
+    ctx.referenceClosedPositions = async wallet => wallet === mockWallet ? [...rows, {
+      ...rows[0], position_pubkey: 'reference-only-loss', pnl_sol: -1000, pnl_usd: -150000,
+    }] : [];
+    await discoverPublicSmartLp(ctx, ctx.now);
+    expect(leaderboard(ctx.db).some(row => row.address === mockWallet)).toBe(false);
+    expect(smartLpStatus(ctx.db, mockWallet, ctx.now).status).toBe('not_qualified');
+    expect(JSON.parse(getMeta(ctx.db, 'historical:' + mockWallet)).review.reason).toBe('Negative PnL in at least one provider');
+    ctx.referenceClosedPositions = async wallet => wallet === mockWallet ? rows : [];
+    await discoverPublicSmartLp(ctx, ctx.now + 1);
+    expect(leaderboard(ctx.db).some(row => row.address === mockWallet)).toBe(true);
+    expect(smartLpStatus(ctx.db, mockWallet, ctx.now + 1).status).toBe('verified');
+  });
+
   it('switches the wallet PnL between SOL and quoted USDC while keeping the position tab', async () => {
     const ctx = fixture(':memory:', { webPassword: await bcrypt.hash('private', 4) });
     await discover(ctx);
