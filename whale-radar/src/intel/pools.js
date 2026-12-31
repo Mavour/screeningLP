@@ -6,7 +6,7 @@ import { mergeLabels } from '../strategy/distribution.js';
 const clamp = (n, max = 1) => Math.max(0, Math.min(max, n));
 export function trendingScore(pool, whales, settings, now) {
   const age = pool.createdAt == null ? null : (now - pool.createdAt) / DAY;
-  if (pool.blacklisted || !(pool.tvl >= settings.minTvl) ||
+  if (pool.blacklisted || pool.quoteOnly || !(pool.tvl >= settings.minTvl) ||
       (settings.minFdv > 0 && !(pool.fdv >= settings.minFdv)) ||
       (age != null && (age < settings.trendMinDays || age > settings.trendMaxDays))) return null;
   const weights = settings.trendWeights;

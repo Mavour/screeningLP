@@ -3,6 +3,15 @@
 Jalankan dari checkout `screeningLP` yang digunakan kedua proses PM2. Pertahankan `.env`, `data/`, `whale-radar/data/`, dan jalur `RADAR_DB` yang sudah aktif. Cadangkan database aktif dengan SQLite `.backup` agar salinan menyertakan transaksi dari WAL.
 
 ```bash
+set -e
+: "${RADAR_DB_PATH:?Set RADAR_DB_PATH ke file SQLite yang sedang dipakai whale-radar}"
+test -f "$RADAR_DB_PATH"
+backup_dir="data/backup-radar-$(date +%Y%m%d-%H%M%S)"
+mkdir -m 700 -p "$backup_dir"
+sqlite3 "$RADAR_DB_PATH" ".backup '$backup_dir/radar.sqlite'"
+if [ -f data/smart-whale-config.json ]; then
+  cp -p data/smart-whale-config.json "$backup_dir/"
+fi
 git status --short
 git pull --ff-only origin main
 npm ci --omit=dev
@@ -24,7 +33,7 @@ Whale Radar mengirim opening terverifikasi oleh RPC dan nominal transaksi yang m
 
 Wallet verified, favorit, dan watchlist dipantau langsung lintas pool. Watchlist token memantau mint dan sampai 12 pool terbaru per sisi pasangan. Discovery umum mencakup 12 pool DLMM terbaru dan sampel pool lama untuk mencari wallet baru.
 
-Telegram memproses event maksimal 10 menit dari waktu transaksi dan mulai setelah opt-in. Status `sent` memerlukan respons sukses dari Telegram. Jika jaringan putus setelah Telegram menerima pesan, retry bisa menghasilkan duplikat karena Telegram tidak menyediakan kunci idempotensi untuk `sendMessage`. Closing tanpa pengembalian likuiditas tidak memiliki nominal deposit.
+Telegram mendahulukan event 10 menit terakhir. Event yang terlambat dapat dikirim hingga 60 menit dari waktu transaksi dan ditandai `Delayed` di History. Status `sent` memerlukan respons sukses dari Telegram. Jika jaringan putus setelah Telegram menerima pesan, retry bisa menghasilkan duplikat karena Telegram tidak menyediakan kunci idempotensi untuk `sendMessage`. Closing tanpa pengembalian likuiditas tidak memiliki nominal deposit.
 
 ## Dashboard iPhone dan sesi
 
@@ -32,7 +41,11 @@ Buka dashboard lewat HTTPS, pilih **Remember this device** saat sign in, lalu pi
 
 ## Coverage alert
 
-Early Watch menampilkan sampel pool DLMM dan DLMM Pro dari Discovery Meteora. **Show matches** menerapkan filter Early Watch. Health menunjukkan status stream dan, secara terpisah, kelengkapan enrichment. Kegagalan metrik pool tidak menghapus opening yang terbukti. Pengiriman deposit tetap memakai nominal USD yang tersedia dan pengaturan tier, termasuk UNKNOWN.
+Early Watch memilih pool dengan aktivitas smart whale dan usia yang memenuhi pengaturan. **Discovery** menampilkan sampel dan opening yang masih menunggu data pool. Health menunjukkan status stream dan kelengkapan enrichment. Pengiriman deposit memakai nominal USD transaksi dan aturan tier, termasuk UNKNOWN.
+
+**Whale quality** memakai logika OR. Konfigurasi baru memilih **Historically Qualified** dan **Verified**. Konfigurasi lama mempertahankan pilihan yang setara dengan ambang sebelumnya. Kosongkan semua checkbox untuk menjeda alert. **Favorite** bisa cocok lewat wallet atau token di watchlist. Statistik bulanan memakai posisi closed pada bulan WITA dan menampilkan coverage valuasi. P&L historis yang tampil berasal dari data posisi terindeks.
+
+Gunakan `npm --prefix whale-radar run check:wallet -- "$WALLET" month` untuk rekonsiliasi posisi closed Meteora dan LP Agent. Masukkan alamat wallet lengkap dan gunakan `LP_AGENT_API_KEY` yang sudah terpasang. Hasil menyertakan posisi yang hanya ditemukan satu provider, jumlah win/loss/breakeven, coverage, dan perbandingan SOL dengan rumus yang sama pada posisi yang cocok.
 
 DLMM Pro kini dikenali melalui instruksi dan event CPI SDK resmi yang cocok dengan pool, posisi, akun NFT, dan event authority. Histori menampilkan lifecycle dan transfer token tanpa mengisi USD dari harga saat ini. Belum ada jalur valuasi transaksi USD Pro yang divalidasi untuk alert deposit.
 

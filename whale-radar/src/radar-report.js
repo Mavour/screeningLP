@@ -39,7 +39,7 @@ export function publicHealth(db, now = Date.now()) {
     [scanState, marketState, walletsState, earlyState].some(state => state !== 'complete');
   const smart = getMeta(db, 'public_smart_lp_health') ?? '';
   const followup = db.prepare('SELECT max(checked_at) AS at FROM smart_lp_evaluations').get().at;
-  const revision = [scanAt, marketAt, walletsAt, getMeta(db, 'public_last_verified_at'), getMeta(db, 'leaderboard_at'), smart, followup, earlyAt, earlyState, scanState, marketState, walletsState, websocket, queue.pending, queue.unresolved, settings.loadConfig().revision, metaNumber(db, 'public_telegram_revision')].join('|');
+  const revision = [scanAt, marketAt, walletsAt, getMeta(db, 'public_profiles_at'), getMeta(db, 'public_last_verified_at'), getMeta(db, 'leaderboard_at'), smart, followup, earlyAt, earlyState, scanState, marketState, walletsState, websocket, queue.pending, queue.unresolved, settings.loadConfig().revision, metaNumber(db, 'public_telegram_revision')].join('|');
   const latestDataAt = Math.max(scanAt ?? 0, marketAt ?? 0, walletsAt ?? 0, metaNumber(db, 'public_last_verified_at') ?? 0) || null;
   const status = !running ? 'offline' : ['starting','connecting','catching_up'].includes(websocket) ? 'syncing' :
     websocket !== 'connected' || slowInbox ? 'degraded' : 'live';

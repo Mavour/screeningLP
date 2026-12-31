@@ -7,14 +7,15 @@ import bs58 from 'bs58';
 import { afterEach, expect, it, vi } from 'vitest';
 import filters from '../../src/state/radarAlertFilters.store.js';
 import { normalizePool } from '../../src/services/meteora.service.js';
-import { config, SOL } from '../src/config.js';
+import { config, feeTvlRatio, SOL } from '../src/config.js';
 import { mockProviders, mockTransaction, mockPool, mockPosition, mockSignature, mockWallet } from '../src/clients/mock.js';
-import { openDb, getMeta, setMeta, savePublicOpening, snapshot, touchWallet } from '../src/db.js';
+import { openDb, getMeta, setMeta, savePublicOpening, savePublicPosition, scheduleWallet, snapshot, touchWallet } from '../src/db.js';
+import { closedPerformance, historicalFailures, performancePeriods } from '../src/discovery/performance.js';
 import { earlyAssessment, refreshEarlyWatch } from '../src/early-watch.js';
 import { feedEvents } from '../src/feed.js';
 import { publicTelegramDelivery } from '../src/notify/public-telegram.js';
 import { catchUp } from '../src/realtime/catch-up.js';
-import { processPublicInbox, publicWatchAddresses, refreshRecentPools } from '../src/realtime/public-worker.js';
+import { processPublicInbox, publicWatchAddresses, refreshPublicProfiles, refreshRecentPools } from '../src/realtime/public-worker.js';
 import { IDL, PROGRAM } from '../src/strategy/instructions.js';
 import { enqueue } from '../src/realtime/worker.js';
 import { createWeb } from '../src/web/server.js';
@@ -22,6 +23,148 @@ import { createWeb } from '../src/web/server.js';
 const log = { info() {}, warn() {} };
 const signature = n => bs58.encode(Buffer.alloc(64, n));
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+it('delivers Verified OR Favorite once per event and pauses all selection when empty', async () => {
+  const db = openDb(':memory:');
+  const now = Date.now();
+  const config = filters.loadConfig();
+  const alert = { ...config.alert, qualities: ['verified', 'favorite'] };
+  vi.spyOn(filters, 'loadConfig').mockReturnValue({ ...config, alert, watch: { wallet: [], token: [] } });
+  const send = vi.fn().mockImplementation(() => Promise.resolve(new Response('{"ok":true}')));
+  vi.stubGlobal('fetch', send);
+  try {
+    touchWallet(db, mockWallet, now);
+    db.prepare('UPDATE wallets SET is_favorite=1 WHERE address=?').run(mockWallet);
+    db.prepare(`INSERT INTO smart_lp_evaluations(wallet,starts_at,ends_at,cohort,status)
+      VALUES (?,?,?,'candidate','verified')`).run(mockWallet, now - 10000, now - 500);
+    setMeta(db, 'public_telegram_since', now - 1000);
+    const deliver = publicTelegramDelivery(db, log, { RADAR_PUBLIC_TELEGRAM: '1', TELEGRAM_BOT_TOKEN: 'fake', RADAR_CHAT_ID: '42' });
+    const save = id => savePublicOpening(db, { position: mockPosition, signature: signature(id),
+      timestamp: now, wallet: mockWallet, pool: mockPool, openingDepositUsd: 5000 });
+    save(51);
+    expect(feedEvents(db).events[0].matchedQualities).toEqual(['verified', 'favorite']);
+    await deliver();
+    await deliver();
+    expect(send).toHaveBeenCalledTimes(1);
+    db.exec('DELETE FROM smart_lp_evaluations');
+    save(52);
+    expect(feedEvents(db).events.find(event => event.signature === signature(52))).toMatchObject({
+      quality: 'observed', matchedQualities: ['favorite'], ready: true,
+    });
+    alert.qualities = [];
+    expect(feedEvents(db).events.find(event => event.signature === signature(52))).toMatchObject({
+      status: 'skipped', reason: 'Alerts paused because no whale quality is selected',
+    });
+    await deliver();
+    expect(send).toHaveBeenCalledTimes(1);
+  } finally { db.close(); }
+});
+
+it('keeps the WITA month boundary separate, counts losses and refuses partial historical evidence', () => {
+  const now = Date.parse('2026-12-31T16:40:00Z');
+  const periods = performancePeriods(now);
+  expect(new Date(periods.month[0]).toISOString()).toBe('2026-12-31T16:00:00.000Z');
+  const row = (id, at, sol, usd, status = 'closed') => ({
+    position_pubkey: id, status, closed_at: Date.parse(at), deposit_sol: 10, pnl_sol: sol, pnl_usd: usd,
+  });
+  const data = [
+    row('previous', '2026-12-31T15:59:59Z', 9, 900),
+    row('winner', '2026-12-31T16:00:00Z', 2, 200),
+    row('loss', '2026-12-31T16:02:00Z', -3, null),
+    row('even', '2026-12-31T16:03:00Z', 0, 0),
+    row('unpriced', '2026-12-31T16:04:00Z', null, null),
+    row('open', '2026-12-31T16:05:00Z', 100, 10000, 'open'),
+  ];
+  const month = closedPerformance(data, ...periods.month);
+  expect(month).toMatchObject({ count: 4, priced: 3, wins: 1, losses: 1, breakeven: 1, unpriced: 1,
+    usdUnpriced: 1, netSol: -1, netUsd: null, winRate: 1 / 3 });
+  expect(closedPerformance(data, ...periods.previous)).toMatchObject({ count: 1, netSol: 9 });
+  expect(historicalFailures(month, filters.loadConfig().wallet)).toContain('Unpriced or unreconciled closes');
+});
+
+it('clears unrealized PnL on confirmed close and allows reconciled realized PnL later', () => {
+  const db = openDb(':memory:');
+  try {
+    touchWallet(db, mockWallet, 1);
+    savePublicPosition(db, { position_pubkey: mockPosition, wallet: mockWallet, pool: mockPool, status: 'open',
+      last_checked_at: 1, pnl_sol: 99, pnl_usd: 9900, current_sol: 100, unclaimed_sol: 2, active_bin_id: 12 });
+    savePublicPosition(db, { position_pubkey: mockPosition, status: 'closed', last_checked_at: 2, closed_at: 2 });
+    const position = () => db.prepare('SELECT * FROM positions WHERE position_pubkey=?').get(mockPosition);
+    expect(position()).toMatchObject({ status: 'closed', pnl_sol: null, pnl_usd: null, current_sol: null,
+      unclaimed_sol: null, active_bin_id: null });
+    savePublicPosition(db, { position_pubkey: mockPosition, status: 'closed', last_checked_at: 3, pnl_sol: -2, pnl_usd: -200 });
+    expect(position()).toMatchObject({ status: 'closed', pnl_sol: -2, pnl_usd: -200 });
+  } finally { db.close(); }
+});
+
+it('saves multiple quality checkboxes from a single CSRF-protected settings form', async () => {
+  const db = openDb(':memory:');
+  setMeta(db, 'public_worker_started_at', Date.now());
+  const app = createWeb({ db, settings: { ...config({ MOCK: '1' }), webPassword: await bcrypt.hash('private', 4) } });
+  const headers = { authorization: 'Basic ' + Buffer.from('mock:private').toString('base64') };
+  const save = vi.spyOn(filters, 'setAlert').mockImplementation(() => {});
+  try {
+    const page = await app.inject({ url: '/web/settings', headers });
+    const csrf = page.body.match(/name="csrf" value="([a-f0-9]+)"/)[1];
+    const response = await app.inject({ method: 'POST', url: '/web/settings',
+      headers: { ...headers, 'content-type': 'application/x-www-form-urlencoded' },
+      payload: new URLSearchParams([['csrf', csrf], ['action', 'alert'], ['key', 'qualities'],
+        ['value', 'verified'], ['value', 'favorite']]).toString() });
+    expect(response.statusCode).toBe(303);
+    expect(save).toHaveBeenCalledWith('qualities', ['verified', 'favorite']);
+  } finally {
+    await app.close();
+    db.close();
+  }
+});
+
+it('leaves Fee/TVL unavailable for missing or dust liquidity and preserves real ratios', () => {
+  expect(feeTvlRatio(5000, 0.01)).toBeNull();
+  expect(feeTvlRatio(5000, 0)).toBeNull();
+  expect(feeTvlRatio(null, 2000)).toBeNull();
+  expect(feeTvlRatio(20, 2000)).toBe(0.01);
+});
+
+it('keeps delayed events visible and sends fresh alerts before delayed alerts', async () => {
+  const db = openDb(':memory:');
+  const now = Date.now();
+  const config = filters.loadConfig();
+  vi.spyOn(filters, 'loadConfig').mockReturnValue({ ...config, alert: { ...config.alert, qualities: ['observed'] } });
+  const send = vi.fn().mockImplementation(() => Promise.resolve(new Response('{"ok":true}')));
+  vi.stubGlobal('fetch', send);
+  try {
+    touchWallet(db, mockWallet, now);
+    setMeta(db, 'public_telegram_since', now - 7200000);
+    const deliver = publicTelegramDelivery(db, log, { RADAR_PUBLIC_TELEGRAM: '1', TELEGRAM_BOT_TOKEN: 'fake', RADAR_CHAT_ID: '42' });
+    for (const [id, age] of [[61, 0], [62, 15 * 60000], [63, 61 * 60000]]) {
+      savePublicOpening(db, { position: mockPosition, signature: signature(id),
+        timestamp: now - age, wallet: mockWallet, pool: mockPool, openingDepositUsd: 5000 });
+    }
+    expect(feedEvents(db, {}, now).events.map(row => [row.status, row.ready])).toEqual([
+      ['pending', true], ['delayed', true], ['delayed', false],
+    ]);
+    await deliver();
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(send.mock.calls[0][1].body).text).not.toContain('Delayed confirmation');
+    expect(JSON.parse(send.mock.calls[1][1].body).text).toContain('Delayed confirmation');
+  } finally { db.close(); }
+});
+
+it('retains the last active position through an empty portfolio and records provider coverage', async () => {
+  const db = openDb(':memory:');
+  try {
+    const row = { position_pubkey: mockPosition, wallet: mockWallet, pool: mockPool, status: 'open', last_checked_at: 1 };
+    touchWallet(db, mockWallet, 1);
+    savePublicPosition(db, row);
+    scheduleWallet(db, mockWallet, 2);
+    const providers = { openPositions: async () => [], closedPositions: async () => { throw new Error('Index unavailable'); } };
+    await refreshPublicProfiles({ db, providers, referenceOpenPositions: async () => [row], logger: log }, 2);
+    expect(db.prepare('SELECT status,last_checked_at FROM positions WHERE position_pubkey=?').get(mockPosition))
+      .toEqual({ status: 'open', last_checked_at: 1 });
+    expect(JSON.parse(getMeta(db, 'public_profile_coverage:' + mockWallet))).toEqual({ at: 2, meteora: 0, lpAgent: 1, matched: 0 });
+    expect(db.prepare('SELECT attempts FROM wallet_jobs WHERE wallet=?').pluck().get(mockWallet)).toBe(1);
+  } finally { db.close(); }
+});
 
 it('keeps the saved cursor on a provider failure, resumes a burst after restart and deduplicates overlapping sources', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'smart-whale-'));
@@ -77,7 +220,8 @@ it('keeps deposits below the threshold, re-filters them without a re-scan and on
   const db = openDb(':memory:');
   const now = Date.now();
   const rules = { DEGEN: { enabled: true, enabledAt: 0, minDepositUsd: 2000 } };
-  vi.spyOn(filters, 'load').mockReturnValue(rules);
+  const settings = filters.loadConfig();
+  vi.spyOn(filters, 'loadConfig').mockReturnValue({ ...settings, filters: rules, alert: { ...settings.alert, qualities: ['observed'] } });
   const send = vi.fn().mockResolvedValueOnce(new Response('{"ok":false}'))
     .mockResolvedValueOnce(new Response('{"ok":true}'));
   vi.stubGlobal('fetch', send);
@@ -193,10 +337,10 @@ it('delivers a verified opening from a quiet new pool under UNKNOWN, while retai
   const db = openDb(':memory:');
   const now = Date.now();
   const settings = filters.loadConfig();
-  const configured = { ...settings, alert: { ...settings.alert, minQuality: 'verified' },
+  const configured = { ...settings, alert: { ...settings.alert, qualities: ['verified'] },
+    filters: { ...settings.filters, UNKNOWN: { enabled: true, enabledAt: 0, minDepositUsd: 500 } },
     watch: { wallet: [], token: [] } };
   vi.spyOn(filters, 'loadConfig').mockReturnValue(configured);
-  vi.spyOn(filters, 'load').mockReturnValue({ ...configured.filters, UNKNOWN: { enabled: true, enabledAt: 0, minDepositUsd: 500 } });
   const send = vi.fn().mockResolvedValue(new Response('{"ok":true}'));
   vi.stubGlobal('fetch', send);
   const providers = mockProviders(now);
@@ -325,8 +469,8 @@ it('retains a chain opening through failed pool enrichment and delivers the same
   provider.openPoolPositions = async () => { throw Error('Pool portfolio unavailable'); };
   provider.marketPool = async () => { throw Error('Market unavailable'); };
   const settings = filters.loadConfig();
-  vi.spyOn(filters, 'load').mockReturnValue({ ...settings.filters,
-    UNKNOWN: { enabled: true, enabledAt: 0, minDepositUsd: 500 } });
+  vi.spyOn(filters, 'loadConfig').mockReturnValue({ ...settings, alert: { ...settings.alert, qualities: ['observed'] },
+    filters: { ...settings.filters, UNKNOWN: { enabled: true, enabledAt: 0, minDepositUsd: 500 } } });
   const send = vi.fn().mockResolvedValue(new Response('{"ok":true}'));
   vi.stubGlobal('fetch', send);
   try {

@@ -2,6 +2,7 @@ import { pathToFileURL } from 'node:url';
 import { telegramEscape, telegramWallet, walletPortfolio } from '../wallet-links.js';
 import { feedEvents } from '../feed.js';
 import { SOL, PUBLIC_OPENING_MIN_USD, config } from '../config.js';
+import alertSettings from '../../../src/state/radarAlertFilters.store.js';
 import { http } from '../clients/http.js';
 import { getMeta, openDb, setMeta } from '../db.js';
 import { publicDatabasePath } from '../public-snapshot.js';
@@ -31,7 +32,9 @@ export function publicTelegramMessage(event, report, dashboardUrl = '') {
   const title = { opened: 'Posisi baru', added: 'Tambah likuiditas', removed: 'Tarik likuiditas', closed: 'Tutup posisi' }[kind];
   const walletLine = 'Wallet  ' + clean(event.wallet);
   const text = [
-    '🐋 Whale Radar · ' + title + (event.tier || alertMarket?.tier ? ' · ' + (event.tier ?? alertMarket.tier) : ''), clean(pool.pair) + (event.protocol ? ' · ' + event.protocol : '') + ' · ' + (event.quality ?? 'Observed whale'), '',
+    '🐋 Whale Radar · ' + title + (event.tier || alertMarket?.tier ? ' · ' + (event.tier ?? alertMarket.tier) : ''), clean(pool.pair) + (event.protocol ? ' · ' + event.protocol : '') + ' · ' + (alertSettings.qualityLabels[event.quality] ?? 'Observed whale'),
+    ...(event.matchedQualities?.length ? ['Alert match  ' + event.matchedQualities.map(value => alertSettings.qualityLabels[value]).join(' / ')] : []),
+    ...(event.delayed ? ['Delayed confirmation'] : []), '',
     ...(alertMarket ? ['Koin LP  ' + clean(alertMarket.symbol || alertMarket.mint) +
       (alertMarket.isMajor ? ' · Aset mayor' : '')] : []),
     ...(event.watched ? ['Watchlist  Ya'] : []),
@@ -105,7 +108,7 @@ export function publicTelegramDelivery(db, logger, env = process.env, signal) {
     try {
       const report = { source: 'Solana RPC + Meteora DLMM Data API' };
       const rows = feedEvents(db, { delivery: true }).events.filter(event => event.ready)
-        .sort((a, b) => Number(b.confluence) - Number(a.confluence)).slice(0, 3);
+        .sort((a, b) => Number(a.delayed) - Number(b.delayed) || Number(b.confluence) - Number(a.confluence)).slice(0, 3);
       for (const event of rows) {
         try {
           const response = await send('https://api.telegram.org/bot' + settings.telegramToken + '/sendMessage', {

@@ -20,8 +20,10 @@ export function http(provider, { rpm, timeout = 8000, retries = 2, fetcher = fet
     const promise = (async () => {
       for (let attempt = 0; ; attempt++) {
         const slot = turn.then(async () => {
-          while (Math.max(next, blockedUntil) > Date.now()) {
-            await delay(Math.max(next, blockedUntil) - Date.now(), undefined, { signal });
+          let waitMs = Math.max(next, blockedUntil) - Date.now();
+          while (waitMs > 0) {
+            await delay(Math.ceil(waitMs), undefined, { signal });
+            waitMs = Math.max(next, blockedUntil) - Date.now();
           }
           next = Date.now() + 60000 / rpm;
         });

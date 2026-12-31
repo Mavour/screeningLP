@@ -3,6 +3,8 @@ import { fetchDiscoveryPage, normalizePool } from '../../src/services/meteora.se
 import constants from '../../src/lib/constants.js';
 import format from '../../src/lib/format.js';
 import { getMeta, setMeta } from './db.js';
+import { feeTvlRatio } from './config.js';
+import { historicalStatus, smartLpStatus } from './discovery/smart-lp.js';
 
 export function earlyAssessment(row, options, now = Date.now()) {
   const poolAge = row.poolAgeHours == null ? null : row.poolAgeHours + (now - row.observedAt) / 3600000;
@@ -25,11 +27,39 @@ export function earlyAssessment(row, options, now = Date.now()) {
 }
 
 export function earlyPools(db, now = Date.now(), includeAll = false) {
-  const options = filters.loadConfig().early;
+  const { early: options, wallet } = filters.loadConfig();
   const complete = getMeta(db, 'early_watch_state') === 'complete';
-  return JSON.parse(getMeta(db, 'early_watch') ?? '[]').map(row => earlyAssessment(row, options, now))
-    .map(row => complete ? row : { ...row, confluenceReady: false })
-    .filter(row => includeAll || row.baseline && (row.early || row.poolAgeHours == null || row.tokenAgeHours == null))
+  const observations = db.prepare(`SELECT p.pool,w.address AS wallet FROM positions p JOIN wallets w ON w.address=p.wallet
+    WHERE p.status='open' AND p.last_checked_at>=? AND w.is_blacklisted=0
+    UNION SELECT json_extract(e.detail,'$.pool'),w.address FROM public_activity_events e
+    JOIN wallets w ON w.address=json_extract(e.detail,'$.wallet') WHERE w.is_blacklisted=0 AND e.happened_at>=?
+      AND coalesce(json_extract(e.detail,'$.kind'),'opened')='opened'`).all(now - 15 * 60000, now - 3600000);
+  const assessed = new Map();
+  const byPool = new Map();
+  for (const observation of observations) {
+    if (!assessed.has(observation.wallet)) assessed.set(observation.wallet, smartLpStatus(db, observation.wallet, now).status === 'verified' ||
+      historicalStatus(db, observation.wallet, wallet, now).qualified);
+    if (!assessed.get(observation.wallet)) continue;
+    if (!byPool.has(observation.pool)) byPool.set(observation.pool, new Set());
+    byPool.get(observation.pool).add(observation.wallet);
+  }
+  const sampled = JSON.parse(getMeta(db, 'early_watch') ?? '[]');
+  const known = new Set(sampled.map(row => row.address));
+  for (const { detail } of db.prepare(`SELECT detail FROM public_activity_events WHERE happened_at>=?
+    AND coalesce(json_extract(detail,'$.kind'),'opened')='opened' ORDER BY happened_at DESC`).all(now - 3600000)) {
+    const event = JSON.parse(detail);
+    if (known.has(event.pool)) continue;
+    known.add(event.pool);
+    sampled.push({ address: event.pool, name: event.poolName, mint: event.alertMarket?.mint, protocol: event.protocol,
+      observedAt: event.timestamp, security: 'UNKNOWN', coverage: 'on_chain_only' });
+  }
+  return sampled.map(row => earlyAssessment(row, options, now))
+    .map(row => {
+      const smartWhales = byPool.get(row.address)?.size ?? 0;
+      return { ...row, smartWhales, early: row.early && smartWhales > 0,
+        confluenceReady: complete && row.confluenceReady && smartWhales > 0 };
+    })
+    .filter(row => includeAll || row.early)
     .sort((a, b) => Number(b.confluenceReady) - Number(a.confluenceReady) || Number(b.early) - Number(a.early) ||
       (b.volumeChange ?? -Infinity) - (a.volumeChange ?? -Infinity));
 }
@@ -72,12 +102,15 @@ export async function refreshEarlyWatch({ db, signal }, now = Date.now(), discov
       const prior = pools.get(pool.poolAddress);
       const volume = raw.volume == null || raw.volume === '' ? null : Number(raw.volume);
       const fee = raw.fee == null || raw.fee === '' ? null : Number(raw.fee);
+      const ratio = feeTvlRatio(fee, pool.tvl);
+      const feePct = ratio == null ? null : ratio * 100;
       pools.set(pool.poolAddress, {
         ...prior, address: pool.poolAddress, name: pool.name, mint: base.address, protocol, tvl: pool.tvl,
         poolAgeHours: hours(pool.poolCreatedAt), tokenAgeHours: hours(base.created_at),
         organicScore: pool.organicScore, holders: pool.holders, security, observedAt: now,
         volumeChange: pool.volumeChangePct, uniqueTraders: pool.uniqueTraders,
-        feeTvlPct: pool.tvl > 0 && Number.isFinite(fee) ? fee / pool.tvl * 100 : null,
+        ['feeTvlPct' + timeframe]: feePct,
+        feeTvlPct: timeframe === '1h' ? feePct : prior?.feeTvlPct ?? null,
         [timeframe === '5m' ? 'volume5' : 'volume1']: Number.isFinite(volume) ? volume : null,
       });
     }

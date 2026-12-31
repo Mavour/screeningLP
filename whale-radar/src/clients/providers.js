@@ -1,6 +1,6 @@
 import { Connection } from '@solana/web3.js';
 import constants from '../../../src/lib/constants.js';
-import { DAY, SOL, WHALE_DEPOSIT_USD, finite } from '../config.js';
+import { DAY, SOL, WHALE_DEPOSIT_USD, finite, feeTvlRatio } from '../config.js';
 import { http, url, ProviderError, parallel } from './http.js';
 import { MAX_TRANSACTION_VERSION } from '../strategy/instructions.js';
 
@@ -12,7 +12,10 @@ const minute = 60000;
 const poolPath = address => '/pools/' + encodeURIComponent(address);
 const timestamp = value => typeof value === 'string' && !/^\d+$/.test(value)
   ? finite(Date.parse(value)) : finite(value) === null ? null : Number(value) * (Number(value) < 1e12 ? 1000 : 1);
-export const marketMint = (x, y) => !x || (constants.QUOTE_MINTS.has(x) && !constants.QUOTE_MINTS.has(y)) ? y : x;
+export const marketMint = (x, y) => {
+  if (constants.QUOTE_MINTS.has(x) && constants.QUOTE_MINTS.has(y)) return null;
+  return !x || constants.QUOTE_MINTS.has(x) && y ? y : x;
+};
 const list = (data, provider) => {
   if (!Array.isArray(data)) throw new ProviderError(provider, null, 'response schema');
   return data;
@@ -41,10 +44,12 @@ export function normalizeLpPosition(row, wallet, status) {
 export function normalizePool(row) {
   const x = row.token_x;
   const y = row.token_y;
-  const token = marketMint(x?.address, y?.address) === y?.address ? y : x;
+  const mint = marketMint(x?.address, y?.address);
+  const token = !mint ? null : mint === y?.address ? y : x;
   const tvl = finite(row.tvl);
   const fees1 = finite(row.fees?.['1h']);
   const fees24 = finite(row.fees?.['24h']);
+  const feeTvl = feeTvlRatio(fees24, tvl);
   const assets = [x, y].filter(item => item?.address && !constants.QUOTE_MINTS.has(item.address));
   const revoked = (asset, authority) => asset[authority + '_authority_disabled'] === true ||
     asset['has_' + authority + '_authority'] === false;
@@ -63,13 +68,14 @@ export function normalizePool(row) {
     marketCapXUsd: finite(x?.market_cap), marketCapYUsd: finite(y?.market_cap),
     decimalsX: finite(x?.decimals), decimalsY: finite(y?.decimals), tvl, fees1, fees24,
     volume5: finite(row.volume?.['5m']), volume1: finite(row.volume?.['1h']), volume24: finite(row.volume?.['24h']),
-    feeTvl: tvl > 0 && fees24 != null ? fees24 / tvl : null,
-    feeTvl1: tvl > 0 && fees1 != null ? fees1 / tvl : null,
-    apr: tvl > 0 && fees24 != null ? fees24 / tvl * 365 : null,
+    feeTvl,
+    feeTvl1: feeTvlRatio(fees1, tvl),
+    apr: feeTvl == null ? null : feeTvl * 365,
     createdAt: timestamp(row.created_at), binStep: finite(row.pool_config?.bin_step),
     baseFeePct: finite(row.pool_config?.base_fee_pct), dynamicFeePct: finite(row.dynamic_fee_pct),
     supply: finite(token?.total_supply), holders: finite(token?.holder_count ?? token?.holders), currentPrice: finite(row.current_price), risks,
     blacklisted: row.is_blacklisted === true, security,
+    quoteOnly: Boolean(x?.address && y?.address && !mint),
   };
 }
 

@@ -65,7 +65,7 @@ test("Established config migrates to OFF without changing legacy thresholds", t 
   const fs = require("node:fs");
   const path = require("node:path");
   const original = fs.readFileSync;
-  const fixture = { version: 1, revision: 8, established: { minTvlUsd: 12345 },
+  const fixture = { version: 1, revision: 8, established: { minTvlUsd: 12345 }, alert: { minQuality: "candidate" },
     filters: { DEGEN: { enabled: true, enabledAt: 42, minDepositUsd: 500 } } };
   const modulePath = require.resolve("../src/state/radarAlertFilters.store");
   const cached = require.cache[modulePath];
@@ -80,6 +80,7 @@ test("Established config migrates to OFF without changing legacy thresholds", t 
     assert.deepEqual(config.filters.DEGEN, fixture.filters.DEGEN);
     assert.equal(config.alert.requireSecurity, false);
     assert.equal(config.alert.includeUpdates, false);
+    assert.deepEqual(config.alert.qualities, ["candidate", "verified"]);
   } finally {
     require.cache[modulePath] = cached;
   }

@@ -7,7 +7,7 @@ import { discoverPublicSmartLp, hasPendingSmartLpFavorites, publicHistoryProvide
 import { summarize, verification } from './discovery/leaderboard.js';
 import { evaluateCohort } from './discovery/smart-lp.js';
 import { assertPublicDatabase, publicDatabasePath, publicStreamProviders, refreshPublicMarket, refreshPublicSnapshot } from './public-snapshot.js';
-import { pollPublicPools, processPublicInbox, publicLiquidityLogs, publicWatchAddresses, refreshPublicWallets, refreshRecentPools } from './realtime/public-worker.js';
+import { pollPublicPools, processPublicInbox, publicLiquidityLogs, publicWatchAddresses, refreshPublicProfiles, refreshPublicWallets, refreshRecentPools } from './realtime/public-worker.js';
 import { watchActivity } from './realtime/watch.js';
 import { publicTelegramDelivery } from './notify/public-telegram.js';
 import { createProviders } from './clients/providers.js';
@@ -28,7 +28,8 @@ async function start() {
   const ctx = { db, logger, startedAt: Date.now() - 10 * 60000, signal: controller.signal, providers: publicStreamProviders(controller.signal),
     settings: { mock: false, webhookUrl: '', concurrency: 2 } };
   const smartContext = { db, logger, settings, publicMeteora: true, signal: controller.signal,
-    providers: publicHistoryProviders(settings, logger, controller.signal, ctx.providers) };
+    providers: publicHistoryProviders(settings, logger, controller.signal, ctx.providers),
+    referenceOpenPositions: settings.lpKey ? createProviders(settings, logger, controller.signal).openPositions : null };
   let web;
   if (process.argv.includes('--web') && settings.web) {
     try {
@@ -90,6 +91,7 @@ async function start() {
   schedule('Early Watch', 120000, () => refreshEarlyWatch(ctx), 0);
   schedule('confirmed transactions', 250, () => processPublicInbox(ctx));
   schedule('tracked wallet refresh', 120000, () => refreshPublicWallets(ctx), 3000);
+  schedule('wallet profiles', 15000, () => refreshPublicProfiles(smartContext), 3000);
   schedule('Meteora market refresh', 120000, async () => {
     try { await refreshPublicMarket(ctx); }
     catch (error) {

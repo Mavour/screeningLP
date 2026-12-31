@@ -43,6 +43,21 @@ function fixture(path = ':memory:', options = {}) {
     logger: { info: vi.fn(), warn: vi.fn(), debug: vi.fn() }, now };
 }
 
+function alertConfig(filters) {
+  const defaults = radarAlertFilters.loadConfig();
+  const mock = vi.spyOn(radarAlertFilters, 'loadConfig').mockReturnValue({
+    ...defaults, filters, alert: { ...defaults.alert, qualities: ['observed', 'candidate'] },
+  });
+  cleanups.push(() => mock.mockRestore());
+  return mock;
+}
+
+function multiTokenHistory(ctx) {
+  const closed = ctx.providers.closedPositions;
+  ctx.providers.closedPositions = async (...args) => (await closed(...args))
+    .map((row, i) => ({ ...row, token_mint: 'fixture-token-' + i % 5 }));
+}
+
 describe('discovery', () => {
   it('ranks eligible wallets, rejects concentrated/bot histories and retains the last leaderboard during provider failure', async () => {
     const ctx = fixture();
@@ -130,6 +145,7 @@ describe('Smart LP verification', () => {
 
   it('audits public follow-up using indexed transfers and Solana fees without LP Agent', async () => {
     const ctx = fixture(':memory:', { minClosed: 3 });
+    multiTokenHistory(ctx);
     ctx.publicMeteora = true;
     const start = ctx.now;
     setMeta(ctx.db, 'public_sample_owners', JSON.stringify([mockWallet]));
@@ -238,7 +254,7 @@ describe('realtime', () => {
     savePublicPosition(ctx.db, positionAt(ctx.now - 1000, 100));
     expect(whalePools(ctx.db)).toEqual([expect.objectContaining({ address: mockPool, depositUsd: 2500 })]);
     setMeta(ctx.db, 'public_snapshot_at', Date.now() + 60000);
-    expect(whalePools(ctx.db)).toEqual([]);
+    expect(whalePools(ctx.db)).toEqual([expect.objectContaining({ address: mockPool, depositUsd: 2500 })]);
     expect(publicActivity(ctx.db)).toEqual([expect.objectContaining({ wallet: mockWallet, depositUsd: 2500 })]);
     expect(ctx.db.prepare('SELECT count(*) AS n FROM event_inbox').get().n).toBe(1);
   });
@@ -409,21 +425,23 @@ describe('dashboard and intelligence', () => {
     const running = await dashboard();
     expect(running).toContain('23 / 59 wallets measured · 2 incomplete · scan running');
     expect(running).toContain('Smart LP scan in progress. Rankings appear when the scan finishes.');
-    expect(running).not.toContain('No records found.');
     setMeta(ctx.db, 'public_sample_owners', JSON.stringify([mockPool]));
     const closedPositions = ctx.providers.closedPositions;
     ctx.providers.closedPositions = vi.fn(async () => []);
     await discoverPublicSmartLp(ctx, ctx.now);
-    expect(ctx.providers.closedPositions).toHaveBeenCalledExactlyOnceWith(mockWallet, ctx.now - ctx.settings.windowDays * DAY);
+    expect(ctx.providers.closedPositions).toHaveBeenCalledWith(mockWallet, ctx.now - 90 * DAY);
     expect(hasPendingSmartLpFavorites(ctx.db)).toBe(false);
     const complete = await dashboard();
     expect(complete).toContain('Ranking criteria not met');
     expect(complete).toContain('No wallets met the Smart LP ranking criteria.');
     expect(leaderboard(ctx.db)).toHaveLength(0);
     ctx.providers.closedPositions = closedPositions;
-    await discoverPublicSmartLp(ctx, ctx.now);
-    expect(publicSmartLpReport(ctx.db)).toMatchObject({ favorites: [],
-      wallets: [{ wallet: mockWallet, rank: 1, favorite: true, status: 'pending' }] });
+    multiTokenHistory(ctx);
+    await discoverPublicSmartLp(ctx, ctx.now + 1);
+    await discoverPublicSmartLp(ctx, ctx.now + 2);
+    expect(publicSmartLpReport(ctx.db).favorites).toEqual([]);
+    expect(publicSmartLpReport(ctx.db).wallets).toContainEqual(expect.objectContaining({
+      wallet: mockWallet, rank: 1, favorite: true, status: 'pending' }));
     expect((await dashboard()).split('data-copy="' + mockWallet + '"')).toHaveLength(2);
   });
 
@@ -436,8 +454,7 @@ describe('dashboard and intelligence', () => {
     const send = vi.fn(async () => new Response(JSON.stringify({ ok: true })));
     vi.stubGlobal('fetch', send);
     cleanups.push(() => vi.unstubAllGlobals());
-    const filters = vi.spyOn(radarAlertFilters, 'load').mockReturnValue({ DEGEN: { enabled: true, enabledAt: 0 } });
-    cleanups.push(() => filters.mockRestore());
+    alertConfig({ DEGEN: { enabled: true, enabledAt: 0 } });
     const deliver = publicTelegramDelivery(ctx.db, ctx.logger, env);
     const at = Date.now();
     ctx.db.prepare('INSERT INTO public_activity_events VALUES (?,?,?,?)').run(mockSignature, mockPosition, at,
@@ -466,7 +483,7 @@ describe('dashboard and intelligence', () => {
     const ctx = fixture();
     await discover(ctx);
     const settings = { DEGEN: { enabled: false, enabledAt: 0 }, SEMI: { enabled: true, enabledAt: 0 }, SAVE: { enabled: true, enabledAt: 0 } };
-    const filters = vi.spyOn(radarAlertFilters, 'load').mockImplementation(() => settings);
+    alertConfig(settings);
     let now = ctx.now;
     const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
     const send = vi.fn(async () => {
@@ -474,7 +491,7 @@ describe('dashboard and intelligence', () => {
       return new Response(JSON.stringify({ ok: true }));
     });
     vi.stubGlobal('fetch', send);
-    cleanups.push(() => { filters.mockRestore(); clock.mockRestore(); vi.unstubAllGlobals(); });
+    cleanups.push(() => { clock.mockRestore(); vi.unstubAllGlobals(); });
     setMeta(ctx.db, 'public_telegram_since', ctx.now - 1000);
     const deliver = publicTelegramDelivery(ctx.db, ctx.logger, { RADAR_PUBLIC_TELEGRAM: '1', TELEGRAM_BOT_TOKEN: 'test', ALLOWED_CHAT_ID: '42' });
     const opening = (id, tier, timestamp) => savePublicOpening(ctx.db, { signature: mockSignature + id, position: mockPosition,
@@ -608,9 +625,9 @@ describe('dashboard and intelligence', () => {
     expect(fresh).toContain('data-position-bins="' + mockPosition);
     setMeta(ctx.db, 'public_snapshot_at', observed + 1000);
     const stale = (await app.inject({ url: path, headers })).body;
-    expect(stale).toContain('Last observed open');
+    expect(stale).toContain('Current status');
     expect(stale).toContain('BID-ASK');
-    expect(stale).toContain('Last observation · Out of range');
+    expect(stale).toContain('Out of range');
     expect(stale).toContain('data-position-bins="' + mockPosition + '" data-refresh-range');
     const live = await app.inject({ url: '/web/positions/' + mockPosition + '/bins', headers });
     expect(live.statusCode).toBe(200);
@@ -703,12 +720,13 @@ describe('dashboard and intelligence', () => {
     ctx.db.prepare('UPDATE positions SET lower_bin_id=7963,upper_bin_id=7963,active_bin_id=7962,bin_step=10 WHERE position_pubkey=?')
       .run(mockPosition);
     const singleBin = (await app.inject({ url: '/web/wallets/' + mockWallet, headers })).body;
-    expect(singleBin).toContain('<div class="range-bounds single-bin"><span>Bin 7,963 · +0.1%</span></div>');
+    expect(singleBin).toContain('data-pct="Bin 7,963 · +0.1%"');
     expect(singleBin).toContain('Bin 7963, active bin 7962, Out of range');
     ctx.db.prepare('UPDATE positions SET lower_bin_id=-301,upper_bin_id=-300,active_bin_id=0,bin_step=500 WHERE position_pubkey=?')
       .run(mockPosition);
     const narrow = (await app.inject({ url: '/web/wallets/' + mockWallet, headers })).body;
-    expect(narrow).toContain('<div class="range-bounds"><span>Bin -301</span><span>Bin -300</span></div>');
+    expect(narrow).toContain('data-pct="Bin -301"');
+    expect(narrow).toContain('data-pct="Bin -300"');
     ctx.db.prepare("UPDATE positions SET status='closed' WHERE position_pubkey=?").run(mockPosition);
     expect((await app.inject({ url, headers })).statusCode).toBe(404);
   });
@@ -736,14 +754,15 @@ describe('dashboard and intelligence', () => {
     const bins = await app.inject({ url: '/web/positions/' + mockPosition + '/bins', headers });
     expect(bins.statusCode).toBe(200);
     for (const html of [profile.body, bins.json().range]) {
-      expect(html).toContain('>$500K</span><span>-50%</span>');
-      expect(html).toContain('>$1M</span><span>0%</span>');
+      expect(html).toMatch(/>\$500K<\/span><span[^>]*>-50%<\/span>/);
+      expect(html).toMatch(/>\$1M<\/span><span[^>]*>0%<\/span>/);
       expect(html).toContain((inverted ? 'Meteora' : 'DEX Screener') + ' reference');
     }
   });
 
   it('publishes a single public candidate with closed history and retains it after a provider failure', async () => {
     const ctx = fixture(':memory:', { webPassword: await bcrypt.hash('private', 4), dormApiKey: 'test-key' });
+    multiTokenHistory(ctx);
     setMeta(ctx.db, 'public_snapshot_at', ctx.now);
     setMeta(ctx.db, 'public_sample_owners', JSON.stringify([mockWallet, mockWallet]));
     const scan = await discoverPublicSmartLp(ctx, ctx.now);
@@ -885,17 +904,17 @@ describe('dashboard and intelligence', () => {
     expect(categorized).not.toContain('>Pending market cap</h2>');
   });
 
-  it('excludes stale public positions after another snapshot refreshes the same pool', async () => {
+  it('retains last-known positions through a newer global snapshot of other wallets', async () => {
     const ctx = fixture();
     await discover(ctx);
     await refreshWallet(ctx, mockWallet);
     const old = ctx.db.prepare('SELECT * FROM positions WHERE position_pubkey=?').get(mockPosition);
     const next = old.last_checked_at + 1000;
     setMeta(ctx.db, 'public_snapshot_at', next);
-    expect(whalePools(ctx.db)).toEqual([]);
+    expect(whalePools(ctx.db)).toEqual([expect.objectContaining({ address: mockPool, depositUsd: old.deposit_usd })]);
     savePosition(ctx.db, { ...old, position_pubkey: 'fresh-public-position', deposit_usd: 2500,
       current_sol: 4, last_checked_at: next });
-    expect(whalePools(ctx.db)).toEqual([expect.objectContaining({ address: mockPool, depositUsd: 2500, size: 4 })]);
+    expect(whalePools(ctx.db)).toEqual([expect.objectContaining({ address: mockPool, depositUsd: old.deposit_usd + 2500 })]);
   });
 
   it('requires more than $2,000 in open deposits for each wallet–pool pair', async () => {

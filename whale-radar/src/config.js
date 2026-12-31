@@ -9,6 +9,8 @@ export const USDC = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
 export const DAY = 86_400_000;
 export const WHALE_DEPOSIT_USD = 2000;
 export const PUBLIC_OPENING_MIN_USD = 2000;
+export const feeTvlRatio = (feesUsd, tvlUsd) => Number.isFinite(feesUsd) && feesUsd >= 0 &&
+  Number.isFinite(tvlUsd) && tvlUsd >= 1000 ? feesUsd / tvlUsd : null;
 export const finite = value => {
   if (value == null || (typeof value !== 'number' && typeof value !== 'string') || String(value).trim() === '') return null;
   const n = Number(value);

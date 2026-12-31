@@ -1,5 +1,4 @@
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createHash } from 'node:crypto';
 import bs58 from 'bs58';
 import { PublicKey } from '@solana/web3.js';
 import { SOL, USDC, DAY, PUBLIC_OPENING_MIN_USD, WHALE_DEPOSIT_USD, finite } from './config.js';
@@ -267,7 +266,7 @@ function distinctPools(rows, used, limit) {
   }).slice(0, limit);
 }
 
-async function sampledOwners(pool, now) {
+async function poolOwners(pool) {
   const keys = await positionRpc(process.env.RADAR_PUBLIC_POSITION_RPC_URL || 'https://api.mainnet-beta.solana.com', {
     method: 'POST', body: { jsonrpc: '2.0', id: 1, method: 'getProgramAccounts', params: [PROGRAM, {
       commitment: 'confirmed', encoding: 'base64', dataSlice: { offset: 40, length: 32 },
@@ -275,28 +274,27 @@ async function sampledOwners(pool, now) {
     }] },
   });
   if (!Array.isArray(keys.result)) throw new Error('Public RPC does not supply position accounts');
-  const counts = new Map();
+  const owners = new Set();
   for (const { account } of keys.result) {
     if (account?.owner !== PROGRAM || account.data?.[1] !== 'base64') continue;
     const bytes = Buffer.from(account.data[0], 'base64');
     if (bytes.length !== 32) continue;
-    const owner = bs58.encode(bytes);
-    counts.set(owner, (counts.get(owner) ?? 0) + 1);
+    owners.add(bs58.encode(bytes));
   }
-  const highCount = [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]?.[0];
-  const seed = pool.address + ':' + Math.floor(now / DAY);
-  const hash = address => createHash('sha256').update(seed + ':' + address).digest('hex');
-  const sampled = [...counts.keys()].filter(address => address !== highCount)
-    .map(owner => ({ owner, order: hash(owner) })).sort((a, b) => a.order.localeCompare(b.order));
-  return [highCount, ...sampled.slice(0, 4).map(row => row.owner)].filter(Boolean);
+  return [...owners].sort();
 }
 
-async function samplePoolWhales(groups, now) {
+async function samplePoolWhales(db, groups, now) {
   const selected = groups.flatMap(([group, pools]) => pools.map(pool => ({ group, pool })));
-  const accounts = await parallel(selected, 3, async ({ group, pool }) =>
-    ({ group, pool, owners: await sampledOwners(pool, now) }));
+  const accounts = await parallel(selected, 3, async ({ group, pool }) => {
+    const owners = await poolOwners(pool);
+    const key = 'public_owner_offset:' + pool.address;
+    const start = owners.length ? (Number(getMeta(db, key)) || 0) % owners.length : 0;
+    const sample = owners.slice(start, start + 8);
+    return { group, pool, owners, sample, key, next: start + sample.length };
+  });
   const available = accounts.map(row => row.value).filter(Boolean);
-  const pairs = available.flatMap(({ group, pool, owners }) => owners.map(owner => ({ group, pool, owner })));
+  const pairs = available.flatMap(({ group, pool, sample }) => sample.map(owner => ({ group, pool, owner })));
   const candidates = await parallel(pairs, 6, async ({ group, pool, owner }) => {
     const pair = { poolAddress: pool.address, binStep: pool.pool_config?.bin_step, tokenX: pool.token_x?.symbol,
       tokenY: pool.token_y?.symbol, tokenXMint: pool.token_x?.address, tokenYMint: pool.token_y?.address };
@@ -319,7 +317,7 @@ async function samplePoolWhales(groups, now) {
   }
   return { wallets: [...wallets], pairs: pairs.length,
     incomplete: accounts.some(row => row.error) || candidates.some(row => row.error),
-    owners: [...new Set(available.flatMap(row => row.owners))],
+    owners: [...new Set(available.flatMap(row => row.owners))], offsets: available.map(({ key, next }) => [key, next]),
     positions: candidates.flatMap(row => wallets.has(row.value?.owner) ? row.value.positions : []),
     groups: [...new Set(available.map(item => item.group))], pools: available.length };
 }
@@ -350,15 +348,21 @@ export function normalizePosition(raw, pair, wallet, activity, now) {
   const priceLow = finite(raw.minPrice);
   const priceHigh = finite(raw.maxPrice);
   const fees = [pnl?.unclaimedFeeTokenX, pnl?.unclaimedFeeTokenY].map(row => finite(row?.amountSol));
+  const deposit = finite(raw.allTimeDeposits?.total?.sol);
+  const withdrawal = finite(raw.allTimeWithdrawals?.total?.sol);
+  const claimed = finite(raw.allTimeFees?.total?.sol);
+  const pnlSol = finite(raw.pnlSol);
+  const reconciled = !raw.isClosed || ([deposit, withdrawal, claimed, pnlSol].every(Number.isFinite) && deposit > 0 &&
+    raw.createdAt > 0 && raw.closedAt >= raw.createdAt &&
+    Math.abs(pnlSol - (withdrawal + claimed - deposit)) <= Math.max(0.00001, Math.abs(pnlSol) * 0.00001));
   return { position_pubkey: raw.positionAddress, wallet, pool: pair.poolAddress,
     token_mint: marketMint(pair.tokenXMint, pair.tokenYMint),
     pool_name: [pair.tokenX, pair.tokenY].filter(Boolean).join('–'),
     status: raw.isClosed ? 'closed' : 'open', opened_at: raw.createdAt ? raw.createdAt * 1000 : null,
     closed_at: raw.closedAt ? raw.closedAt * 1000 : null, lower_bin_id: finite(raw.lowerBinId),
-    upper_bin_id: finite(raw.upperBinId), active_bin_id: finite(raw.poolActiveBinId), bin_step: finite(pair.binStep),
-    deposit_sol: finite(raw.allTimeDeposits?.total?.sol), deposit_usd: finite(raw.allTimeDeposits?.total?.usd),
-    withdraw_sol: finite(raw.allTimeWithdrawals?.total?.sol),
-    fees_sol: finite(raw.allTimeFees?.total?.sol), pnl_sol: finite(raw.pnlSol), pnl_usd: finite(raw.pnlUsd),
+    upper_bin_id: finite(raw.upperBinId), active_bin_id: raw.isClosed ? null : finite(raw.poolActiveBinId), bin_step: finite(pair.binStep),
+    deposit_sol: deposit, deposit_usd: finite(raw.allTimeDeposits?.total?.usd), withdraw_sol: withdrawal,
+    fees_sol: claimed, pnl_sol: reconciled ? pnlSol : null, pnl_usd: reconciled ? finite(raw.pnlUsd) : null,
     current_sol: finite(pnl?.balancesSol), unclaimed_sol: fees.every(value => value != null) ? fees[0] + fees[1] : null,
     in_range: typeof raw.isOutOfRange === 'boolean' ? Number(!raw.isOutOfRange) : null,
     strategy_label: opened?.label, strategy_source: opened?.label ? 'instruction' : null,
@@ -434,6 +438,9 @@ export async function refreshPublicSnapshot(db, { signal } = {}) {
     get('/pools', { page_size: 10, sort_by: 'pool_created_at:desc', filter_by: 'is_blacklisted=false && tvl>50 && volume_24h<100' }),
   ]);
   const active = liquid.data.map(row => poolData(row, now));
+  const page = Number(getMeta(db, 'public_pool_page')) || 1;
+  const broad = await get('/pools', { page, page_size: 6, sort_by: 'pool_created_at:asc', filter_by: 'is_blacklisted=false' })
+    .catch(() => null);
   const uniquePools = new Set();
   const groups = [
     ['Established active', liquid.data.filter(row => now - Number(row.created_at) >= 7 * DAY)],
@@ -443,10 +450,20 @@ export async function refreshPublicSnapshot(db, { signal } = {}) {
     for (const pool of selected) uniquePools.add(pool.address);
     return [name, selected];
   });
-  const scan = await samplePoolWhales(groups, now);
+  const catalog = distinctPools(broad?.data ?? [], uniquePools, 6);
+  if (catalog.length) groups.push(['Catalog rotation', catalog]);
+  const scan = await samplePoolWhales(db, groups, now);
   const fallback = !scan.wallets.length;
   const events = fallback ? await sampledActivity(thin.data) : [];
   const wallets = fallback ? [...new Set(events.map(event => event.wallet))].slice(0, 8) : scan.wallets;
+  signal?.throwIfAborted();
+  db.transaction(() => {
+    for (const owner of scan.owners) touchWallet(db, owner, now);
+    for (const [key, next] of scan.offsets) setMeta(db, key, next);
+    if (broad && broad.current_page === page && Number.isSafeInteger(broad.pages)) {
+      setMeta(db, 'public_pool_page', page < broad.pages ? page + 1 : 1);
+    }
+  }).immediate();
   if (!wallets.length) throw new Error('No candidates found in this public RPC sample; previous snapshot retained');
   const activity = new Map(events.map(event => [event.position, event]));
   const portfolios = await parallel(wallets, 3, address => walletPositions(address, activity, now));

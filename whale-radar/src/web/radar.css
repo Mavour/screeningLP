@@ -55,6 +55,7 @@ small { color: var(--muted); }
 .rail nav a[aria-current] { color: var(--accent); background: #262219; }
 .nav-symbol { display: inline-flex; }
 .nav-short-label { display: none; }
+.mobile-nav, .mobile-more, .card-actions { display: none; }
 .rail-foot { display: flex; align-items: center; gap: 8px; margin-top: auto; padding: 16px 8px 0; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; }
 .rail-foot .network-dot { background: var(--muted); }
 .workspace { min-width: 0; margin-left: var(--rail); min-height: 100dvh; }
@@ -193,9 +194,13 @@ meter::-webkit-meter-optimum-value { background: var(--accent); }
 .single-bin .range-endpoint { text-align: center; }
 .range-market-cap { color: var(--text); font-weight: 600; white-space: nowrap; }
 .range-track { position: relative; height: 4px; margin: 4px 0; border-radius: 4px; background: var(--line); }
-.range-fill { position: absolute; inset: 0 calc(100% - var(--hi)) 0 var(--lo); border-radius: inherit; background: #9c805a; }
-.range-marker { position: absolute; left: var(--x); inset-block: -4px; width: 2px; background: var(--accent); transform: translateX(-50%); }
-.is-out-of-range .range-marker, .bin-chart-marker { background: var(--loss); }
+.range-fill { position: absolute; inset: 0 calc(100% - var(--hi)) 0 var(--lo); border-radius: inherit; background: #5f9cf1; }
+.range-end, .range-marker { position: absolute; left: var(--x); transform: translateX(-50%); }
+.range-end { top: -2px; width: 8px; height: 8px; border-radius: 50%; background: #a6ccff; }
+.range-marker { inset-block: -4px; width: 2px; background: #ffd364; }
+.bin-chart-marker { background: var(--loss); }
+.range-unit { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.range-unit select { width: auto; min-height: 28px; padding-block: 2px; }
 .is-out-of-range .range-status { color: var(--loss); }
 .bin-detail-content { margin-top: 8px; }
 .bin-history { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
@@ -257,6 +262,34 @@ meter::-webkit-meter-optimum-value { background: var(--accent); }
   .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .advanced-grid { grid-template-columns: minmax(0, 1fr); }
   input:not([type=hidden]):not([type=checkbox]), select { font-size: 16px; }
+  .public-rail nav { display: none; }
+  body:has(.mobile-nav) main { padding-bottom: calc(80px + env(safe-area-inset-bottom)); }
+  .mobile-nav {
+    position: fixed; z-index: 12; inset: auto 0 0; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
+    padding: 4px 4px calc(4px + env(safe-area-inset-bottom)); background: var(--panel); border-top: 1px solid var(--line);
+  }
+  .mobile-nav a, .mobile-nav button, .mobile-more a {
+    display: flex; align-items: center; justify-content: center; gap: 4px; color: var(--muted); text-decoration: none;
+  }
+  .mobile-nav a, .mobile-nav button { flex-direction: column; min-height: 48px; font-size: 11px; padding: 2px; }
+  .mobile-nav button { background: transparent; border: 0; }
+  .mobile-nav [aria-current], .mobile-nav .current, .mobile-more [aria-current] { color: var(--accent); }
+  .mobile-more[open] {
+    display: grid; position: fixed; inset: auto 0 0; margin: 0; width: 100%; max-width: none;
+    padding: 16px 16px calc(16px + env(safe-area-inset-bottom)); color: var(--text); background: var(--panel);
+    border: 1px solid var(--line); border-radius: 16px 16px 0 0;
+  }
+  .mobile-more a { justify-content: flex-start; min-height: 44px; }
+  .mobile-more::backdrop { background: rgb(0 0 0 / 60%); }
+  .scroll:not(.tape-table) { overflow: visible; }
+  .scroll:not(.tape-table) :is(table, tbody, tr) { display: block; width: 100%; min-width: 0; }
+  .scroll:not(.tape-table) thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .scroll:not(.tape-table) tbody tr { padding: 8px 10px; }
+  .scroll:not(.tape-table) td { display: block; white-space: normal; overflow-wrap: anywhere; min-width: 0; max-width: none; }
+  .scroll:not(.tape-table) td[data-label]::before { content: attr(data-label); display: block; color: var(--muted); font-size: 12px; }
+  .scroll:not(.tape-table) .card-actions { display: none; }
+  .radar-js .scroll:not(.tape-table) .card-actions { display: block; }
+  .radar-js .scroll:not(.tape-table) tr:has(.card-actions):not([data-expanded]) td:nth-child(n+4):not(.card-actions) { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; transition-duration: 0s !important; }

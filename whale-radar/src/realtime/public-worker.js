@@ -1,9 +1,9 @@
 import { normalizePool } from '../clients/providers.js';
 import { parallel } from '../clients/http.js';
 import settings from '../../../src/state/radarAlertFilters.store.js';
-import { smartLpStatus } from '../discovery/smart-lp.js';
+import { historicalStatus, smartLpStatus } from '../discovery/smart-lp.js';
 import { catchUp } from './catch-up.js';
-import { getMeta, latestPools, refreshProfile, savePublicOpening, savePublicPosition, setMeta, snapshot, touchWallet } from '../db.js';
+import { getMeta, latestPools, refreshProfile, savePublicOpening, savePublicPosition, scheduleWallet, setMeta, snapshot, touchWallet } from '../db.js';
 import { openingDepositUsd, serializePublicOpening } from '../public-snapshot.js';
 import { parseProPositions, PRO_PROGRAM } from '../strategy/dlmm-pro.js';
 import { classifyOpeningMarket } from '../opening-market.js';
@@ -39,15 +39,16 @@ export async function refreshRecentPools({ db, providers, signal }) {
 }
 
 export function publicWatchAddresses(db) {
-  const wallets = db.prepare(`SELECT w.address,w.is_favorite FROM wallets w WHERE w.is_blacklisted=0 AND
-    (w.is_favorite=1 OR EXISTS (SELECT 1 FROM smart_lp_evaluations e WHERE e.wallet=w.address AND e.status='verified'))
+  const wallets = db.prepare(`SELECT w.address,w.is_favorite,w.current_rank FROM wallets w WHERE w.is_blacklisted=0 AND
+    (w.is_favorite=1 OR w.current_rank IS NOT NULL OR EXISTS (SELECT 1 FROM smart_lp_evaluations e WHERE e.wallet=w.address AND e.status='verified'))
     ORDER BY w.address`).all();
-  const watch = settings.loadConfig().watch;
+  const { watch, wallet } = settings.loadConfig();
   const observed = db.prepare('SELECT DISTINCT wallet FROM whale_deposits').pluck().all();
   const blocked = new Set(db.prepare('SELECT address FROM wallets WHERE is_blacklisted=1').pluck().all());
   return [...new Set([...publicWatchPools(db), ...watch.token, ...watch.wallet.filter(address => !blocked.has(address)),
     ...observed.filter(isAddress), ...wallets.filter(row => row.is_favorite ||
-    smartLpStatus(db, row.address).status === 'verified').map(row => row.address).filter(isAddress)])];
+    smartLpStatus(db, row.address).status === 'verified' ||
+    row.current_rank != null && historicalStatus(db, row.address, wallet).qualified).map(row => row.address).filter(isAddress)])];
 }
 
 export function publicLiquidityLogs(logs) {
@@ -78,7 +79,7 @@ export async function refreshPublicWallets({ db, providers, logger, signal }, no
     signal?.throwIfAborted();
     db.transaction(() => {
       const previous = db.prepare('SELECT observed_at FROM public_pool_refresh WHERE wallet=? AND pool=?').get(wallet, pool);
-      if ((previous?.observed_at ?? 0) > now || Number(getMeta(db, 'public_snapshot_at') ?? 0) > now) return;
+      if ((previous?.observed_at ?? 0) > now) return;
       db.prepare(`INSERT INTO public_pool_refresh VALUES (?,?,?) ON CONFLICT(wallet,pool)
         DO UPDATE SET observed_at=excluded.observed_at`).run(wallet, pool, now);
       for (const { position } of state.positions.values()) savePublicPosition(db, position);
@@ -91,6 +92,40 @@ export async function refreshPublicWallets({ db, providers, logger, signal }, no
   if (errors.length < targets.length) setMeta(db, 'public_wallets_at', now);
   setMeta(db, 'public_wallets_state', errors.length === 0 ? (targets.length ? 'complete' : 'waiting') :
     errors.length < targets.length ? 'partial' : 'failed');
+}
+
+export async function refreshPublicProfiles({ db, providers, referenceOpenPositions, logger, signal }, now = Date.now()) {
+  const jobs = db.prepare(`SELECT j.wallet,j.attempts FROM wallet_jobs j JOIN wallets w ON w.address=j.wallet
+    WHERE j.due_at<=? AND w.is_blacklisted=0 ORDER BY j.due_at LIMIT 2`).all(now);
+  for (const job of jobs) {
+    const [open, closed, reference] = await Promise.allSettled([
+      providers.openPositions(job.wallet), providers.closedPositions(job.wallet, now - 90 * 86400000),
+      referenceOpenPositions?.(job.wallet),
+    ]);
+    signal?.throwIfAborted();
+    const complete = open.status === 'fulfilled' && closed.status === 'fulfilled';
+    db.transaction(() => {
+      for (const result of [open, closed]) {
+        if (result.status === 'fulfilled') {
+          for (const row of result.value) savePublicPosition(db, { ...row, last_checked_at: now });
+        }
+      }
+      refreshProfile(db, job.wallet, now);
+      if (referenceOpenPositions) {
+        const ids = result => result.status === 'fulfilled' ? new Set(result.value.map(row => row.pool + ':' + row.position_pubkey)) : null;
+        const indexed = ids(open);
+        const comparison = ids(reference);
+        setMeta(db, 'public_profile_coverage:' + job.wallet, JSON.stringify({ at: now, meteora: indexed?.size,
+          lpAgent: comparison?.size, matched: indexed && comparison ? [...indexed].filter(id => comparison.has(id)).length : null }));
+      }
+      if (open.status === 'fulfilled') db.prepare('UPDATE wallets SET refreshed_at=? WHERE address=?').run(now, job.wallet);
+      if (open.status === 'fulfilled' || closed.status === 'fulfilled') setMeta(db, 'public_profiles_at', now);
+      if (complete) db.prepare('DELETE FROM wallet_jobs WHERE wallet=?').run(job.wallet);
+      else db.prepare('UPDATE wallet_jobs SET attempts=attempts+1,due_at=? WHERE wallet=?')
+        .run(now + Math.min(1800000, 60000 * 2 ** Math.min(job.attempts, 5)), job.wallet);
+    }).immediate();
+    if (!complete) logger.warn({ wallet: job.wallet, open: open.status, closed: closed.status }, 'Wallet profile refresh incomplete');
+  }
 }
 
 function persist(ctx, group, state, openings, alertMarket, signature, at, observedAt) {
@@ -107,7 +142,7 @@ function persist(ctx, group, state, openings, alertMarket, signature, at, observ
       savePublicOpening(db, { ...event, depositUsd: amount, alertMarket });
     }
     if (state.pool) snapshot(db, state.pool, observedAt);
-    if ((previous?.observed_at ?? 0) > observedAt || Number(getMeta(db, 'public_snapshot_at') ?? 0) > observedAt) return;
+    if ((previous?.observed_at ?? 0) > observedAt) return;
     if (state.current) db.prepare(`INSERT INTO public_pool_refresh VALUES (?,?,?) ON CONFLICT(wallet,pool)
       DO UPDATE SET observed_at=excluded.observed_at`).run(group.wallet, group.pool, observedAt);
     const events = new Map(group.liquidity.map(event => [event.position, event]));
@@ -123,8 +158,10 @@ function persist(ctx, group, state, openings, alertMarket, signature, at, observ
     }
     for (const position of group.closures) {
       const prior = db.prepare('SELECT * FROM positions WHERE position_pubkey=?').get(position);
-      if (prior?.status === 'open') savePublicPosition(db, { ...prior, status: 'closed', closed_at: at, last_checked_at: observedAt });
+      if (prior?.status === 'open') savePublicPosition(db, {
+        position_pubkey: position, status: 'closed', closed_at: at, last_checked_at: observedAt });
     }
+    if (group.closures.length) scheduleWallet(db, group.wallet, observedAt);
     refreshProfile(db, group.wallet, observedAt);
     setMeta(db, 'public_last_verified_at', observedAt);
     logger.info({ pool: group.pool, signature, amountUsd: amount, latencyMs: observedAt - at }, 'Public pool deposits verified');

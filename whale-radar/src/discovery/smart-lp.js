@@ -1,6 +1,8 @@
 import userSettings from '../../../src/state/radarAlertFilters.store.js';
 import { DAY, SOL, finite } from '../config.js';
 import { parallel } from '../clients/http.js';
+import { getMeta } from '../db.js';
+import { historicalFailures } from './performance.js';
 
 const FIVE_MINUTES = 300000;
 
@@ -107,10 +109,8 @@ export function evaluateEvidence(positions, open, start, options) {
 export async function evaluateCohort(ctx, summarize, verification, now = Date.now()) {
   const { db, settings, providers, logger } = ctx;
   const quality = userSettings.loadConfig().wallet;
-  db.prepare(`UPDATE smart_lp_evaluations SET status='inconclusive'
-    WHERE status='insufficient' AND ends_at<?`).run(now - 7 * DAY);
   const due = db.prepare(`SELECT e.* FROM smart_lp_evaluations e JOIN wallets w ON w.address=e.wallet
-    WHERE w.is_blacklisted=0 AND e.ends_at<=? AND e.status IN ('pending','insufficient')
+    WHERE w.is_blacklisted=0 AND e.ends_at<=? AND e.status IN ('pending','insufficient','inconclusive')
       AND (e.checked_at IS NULL OR e.checked_at<=?)
     ORDER BY e.checked_at IS NOT NULL,e.checked_at,e.ends_at LIMIT ?`).all(now, now - DAY, settings.concurrency);
   await parallel(due, Math.min(settings.concurrency, 2), async cohort => {
@@ -197,4 +197,13 @@ export function smartLpStatus(db, wallet, now = Date.now()) {
   if (verified && (newest.status === 'pending' || newest.ends_at <= verified.ends_at)) return { ...verified, status: 'verified' };
   if (newest.status === 'verified' && newest.cohort === 'candidate') return { ...newest, status: 'stale' };
   return newest;
+}
+
+export function historicalStatus(db, wallet, rules, now = Date.now()) {
+  const record = JSON.parse(getMeta(db, 'historical:' + wallet) ?? 'null');
+  if (!record) return { qualified: false, reasons: ['History not screened'] };
+  const stale = now - record.at > 7 * DAY;
+  const reasons = record.stats ? historicalFailures(record.stats, rules) : [];
+  if (record.error || stale) reasons.unshift(stale ? 'History is stale' : 'History unavailable · retry queued');
+  return { ...record, qualified: !reasons.length && Boolean(record.stats), reasons };
 }

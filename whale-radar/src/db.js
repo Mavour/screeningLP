@@ -116,6 +116,10 @@ const migrations = [
     PRIMARY KEY(signature,address));`,
   `CREATE TABLE web_sessions (digest TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
   CREATE INDEX web_session_expiry ON web_sessions(expires_at);`,
+  `DROP VIEW current_position_observations;
+  CREATE VIEW current_position_observations AS
+    SELECT position_pubkey FROM positions WHERE status='open';
+  CREATE INDEX positions_wallet_closed ON positions(wallet,closed_at) WHERE status='closed';`,
 ];
 
 const positionFields = [
@@ -131,6 +135,15 @@ export function openDb(path) {
   db.pragma('busy_timeout = 5000');
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
+  const version = db.pragma('user_version', { simple: true });
+  if (path !== ':memory:' && version > 0 && version < migrations.length) {
+    try {
+      db.prepare('VACUUM INTO ?').run(path + '.before-v' + migrations.length + '-' + Date.now() + '-' + process.pid + '.bak');
+    } catch (error) {
+      db.close();
+      throw error;
+    }
+  }
   db.transaction(() => {
     const current = db.pragma('user_version', { simple: true });
     if (current > migrations.length) throw new Error('Database schema is newer than this app');
@@ -183,7 +196,13 @@ export function savePosition(db, row, bins) {
   if (previous?.strategy_source === 'instruction' && row.strategy_source !== 'instruction') {
     for (const key of ['strategy_label', 'strategy_source', 'confidence']) data[key] = previous[key];
   }
-  if (row.status === 'closed') data.in_range = null;
+  if (row.status === 'closed') {
+    for (const key of ['in_range', 'current_sol', 'unclaimed_sol']) data[key] = null;
+    for (const key of ['pnl_sol', 'pnl_usd']) if (Object.hasOwn(row, key)) data[key] = row[key] ?? null;
+    if (previous?.status === 'open') {
+      for (const key of ['pnl_sol', 'pnl_usd', 'active_bin_id']) data[key] = row[key] ?? null;
+    }
+  }
   const interval = row.observeRange && row.in_range != null && previous?.status === 'open' && previous.in_range != null
     ? Math.min(30 * 60000, Math.max(0, row.last_checked_at - previous.last_checked_at)) : 0;
   data.observed_ms = (previous?.observed_ms ?? 0) + interval;
@@ -261,5 +280,8 @@ export function snapshot(db, pool, now, alertId = null) {
 
 export function latestPools(db) {
   return db.prepare(`SELECT s.detail FROM pool_snapshots s JOIN
-    (SELECT pool,max(id) AS id FROM pool_snapshots GROUP BY pool) latest ON latest.id=s.id`).all().map(row => JSON.parse(row.detail));
+    (SELECT pool,max(id) AS id FROM pool_snapshots GROUP BY pool) latest ON latest.id=s.id`).all().map(row => {
+    const pool = JSON.parse(row.detail);
+    return pool.tvl >= 1000 ? pool : { ...pool, feeTvl: null, feeTvl1: null, apr: null };
+  });
 }

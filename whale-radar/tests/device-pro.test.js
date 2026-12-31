@@ -80,8 +80,17 @@ function proFixture() {
   const pubkeys = [mockPool, mockWallet, mockPosition, nft, nftAccount].map(pubkeyBytes);
   const innerInstructions = evts.map((name, index) => {
     const event = PRO_IDL.events.find(row => row.name === name);
-    const tail = name === 'EvtOpenPosition' ? Buffer.alloc(4) : name === 'EvtClosePosition' ? Buffer.alloc(0) : Buffer.alloc(44);
-    if (name.includes('Liquidity')) tail.writeBigUInt64LE(BigInt(index === 1 ? 2e9 : 1e9));
+    const tail = name === 'EvtOpenPosition' ? Buffer.alloc(20) : name === 'EvtClosePosition' ? Buffer.alloc(0) : Buffer.alloc(60);
+    if (name === 'EvtOpenPosition') {
+      tail.writeUInt32LE(2, 0);
+      [-20, -10, 10, 20].forEach((tick, i) => tail.writeInt32LE(tick, 4 + 4 * i));
+    }
+    if (name.includes('Liquidity')) {
+      tail.writeBigUInt64LE(BigInt(index === 1 ? 2e9 : 1e9));
+      tail.writeBigUInt64LE(2n, 32);
+      tail.writeUInt32LE(1, 40);
+      tail.writeBigUInt64LE(index === 1 ? 1000n : 500n, 44);
+    }
     const encoded = Buffer.concat([Buffer.from('e445a52e51cb9a1d', 'hex'), Buffer.from(event.discriminator), ...pubkeys, tail]);
     return { index, instructions: [{ programId: PRO_PROGRAM, accounts: [authority.toBase58()], data: bs58.encode(encoded) }] };
   });
@@ -100,7 +109,10 @@ it('validates Pro open/add/remove/close against program events and keeps one unp
   expect(event).toMatchObject({ protocol: 'dlmm_pro', kind: 'opened', wallet: mockWallet,
     actions: ['opened', 'added', 'removed', 'closed'], closed: true,
     transfers: [{ mint: SOL, amount: '2000000000', decimals: 9 }],
-    withdrawalTransfers: [{ mint: SOL, amount: '1000000000', decimals: 9 }], valuation: 'unavailable' });
+    withdrawalTransfers: [{ mint: SOL, amount: '1000000000', decimals: 9 }], valuation: 'unavailable',
+    proRanges: [{ lower: -20, upper: -10 }, { lower: 10, upper: 20 }],
+    proLiquidity: [{ action: 'added', slots: [{ slot: 1, liquidity: '1000' }] },
+      { action: 'removed', slots: [{ slot: 1, liquidity: '500' }] }] });
   const forged = structuredClone(tx);
   for (const group of forged.meta.innerInstructions) group.instructions[0].accounts = [mockWallet];
   expect(parseProPositions(forged)).toEqual([]);
@@ -120,7 +132,7 @@ it('validates Pro open/add/remove/close against program events and keeps one unp
     await processPublicInbox({ db, providers: { transaction: async () => tx }, logger: main.log }, [mockPool]);
     const events = feedEvents(db).events;
     expect(events).toHaveLength(1);
-    expect(events[0]).toMatchObject({ protocol: 'DLMM Pro', kind: 'opened', ready: false, reason: 'Transaction amount pending' });
+    expect(events[0]).toMatchObject({ protocol: 'DLMM Pro', kind: 'opened', ready: false, value: null });
     const text = publicTelegramMessage(events[0], { source: 'Solana RPC' });
     const url = 'https://app.lpagent.io/portfolio?address=' + mockWallet + '&chain=SOL';
     expect(text.text).toContain(url.replace('&', '&amp;'));

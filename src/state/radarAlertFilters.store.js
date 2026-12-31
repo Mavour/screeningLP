@@ -1,19 +1,22 @@
 const { readJson, writeJson, DATA_DIR } = require("./jsonStore");
 const { PublicKey } = require("@solana/web3.js");
 const { parse } = require("dotenv");
-const { readFileSync, openSync, closeSync, unlinkSync, mkdirSync } = require("node:fs");
+const { readFileSync, openSync, closeSync, unlinkSync, mkdirSync, copyFileSync, constants } = require("node:fs");
 const { join } = require("node:path");
 const { MENU } = require("../lib/constants");
 const defaults = require("../../config/indicators.default");
 
 const TIERS = ["DEGEN", "SEMI", "SAVE", "FAVORITE", "UNKNOWN"];
 const FILE = "smart-whale-config.json";
-const qualities = ["observed", "candidate", "verified"];
-const alertDefaults = { enabled: true, enabledAt: 0, minQuality: "observed", requireSecurity: false, includeUpdates: false };
-const walletDefaults = { minWinRatePct: 50, minNetRoiPct: 0, minPositiveWeeks: 3, maxRealizedDrawdownSol: 0 };
-const earlyDefaults = { minTvlUsd: 5000, minVolume5mUsd: 1000, minVolume1hUsd: 10000,
-  maxTokenAgeHours: 168, maxPoolAgeHours: 48, minVolumeChangePct: 0, minUniqueTraders: 10,
-  minOrganicScore: 50, minFeeTvlPct: 0, minHolders: 0 };
+const qualityLabels = { observed: "Observed", candidate: "Candidate", historical: "Historically Qualified",
+  verified: "Verified", favorite: "Favorite" };
+const qualities = Object.keys(qualityLabels);
+const alertDefaults = { enabled: true, enabledAt: 0, qualities: ["historical", "verified"], requireSecurity: false, includeUpdates: false };
+const walletDefaults = { minWinRatePct: 60, minNetRoiPct: 5, minPositiveWeeks: 3, maxRealizedDrawdownSol: 0,
+  minClosedPositions: 20, minUniqueTokens: 5, minNetProfitSol: 1, minNetProfitUsd: 0, minProfitFactor: 1.5, maxProfitConcentrationPct: 40 };
+const earlyDefaults = { minTvlUsd: 0, minVolume5mUsd: 0, minVolume1hUsd: 0,
+  maxTokenAgeHours: 24, maxPoolAgeHours: 24, minVolumeChangePct: 0, minUniqueTraders: 0,
+  minOrganicScore: 0, minFeeTvlPct: 0, minHolders: 0 };
 
 function amount(value) {
   if (!["string", "number"].includes(typeof value) || !String(value).trim() ||
@@ -42,13 +45,19 @@ function storedConfig() {
 
 function loadConfig() {
   const stored = storedConfig();
-  if (stored?.version === 1 || stored?.version === 2) return {
-    ...stored, version: 2, establishedEnabled: stored.establishedEnabled === true,
-    wallet: { ...walletDefaults, ...stored.wallet }, early: { ...earlyDefaults, ...stored.early },
-    watch: { wallet: [], token: [], ...stored.watch },
-    alert: { ...alertDefaults, ...stored.alert },
-    filters: { UNKNOWN: { enabled: true, enabledAt: 0, minDepositUsd: 2000 }, ...stored.filters },
-  };
+  if (stored?.version === 1 || stored?.version === 2) {
+    const { minQuality, ...savedAlert } = stored.alert ?? {};
+    const legacy = ["observed", "candidate", "verified"];
+    const selection = legacy.includes(minQuality) ? legacy.slice(legacy.indexOf(minQuality)) : alertDefaults.qualities;
+    return {
+      ...stored, version: 2, establishedEnabled: stored.establishedEnabled === true,
+      wallet: { ...walletDefaults, ...stored.wallet }, early: { ...earlyDefaults, ...stored.early },
+      watch: { wallet: [], token: [], ...stored.watch },
+      alert: { ...alertDefaults, ...savedAlert,
+        qualities: qualities.filter(quality => (Array.isArray(savedAlert.qualities) ? savedAlert.qualities : selection).includes(quality)) },
+      filters: { UNKNOWN: { enabled: true, enabledAt: 0, minDepositUsd: 2000 }, ...stored.filters },
+    };
+  }
   if (stored) throw new Error("Unsupported Smart Whale settings version");
   const saved = readJson("radar-alert-filters.json", {}) ?? {};
   let radarEnv = {};
@@ -74,8 +83,14 @@ function update(edit) {
     throw error;
   }
   try {
+    const stored = storedConfig();
     const config = loadConfig();
     edit(config);
+    if (stored && !Array.isArray(stored.alert?.qualities)) {
+      const source = join(DATA_DIR, FILE);
+      try { copyFileSync(source, source + ".before-whale-quality.bak", constants.COPYFILE_EXCL); }
+      catch (error) { if (error.code !== "EEXIST") throw error; }
+    }
     config.revision++;
     writeJson(FILE, config);
     return config;
@@ -86,7 +101,8 @@ function update(edit) {
 }
 
 function initialize() {
-  return storedConfig()?.version === 2 ? loadConfig() : update(() => {});
+  const stored = storedConfig();
+  return stored?.version === 2 && Array.isArray(stored.alert?.qualities) ? loadConfig() : update(() => {});
 }
 
 function load() { return loadConfig().filters; }
@@ -116,8 +132,9 @@ function setEarly(key, value) {
 function setWallet(key, value) {
   if (!Object.hasOwn(walletDefaults, key)) throw new Error("Unknown Smart Wallet setting");
   const number = amount(value);
-  if (key === "minWinRatePct" && number > 100) throw new Error("Win rate must be 0–100");
-  if (key === "minPositiveWeeks" && (!Number.isInteger(number) || number < 1)) throw new Error("Enter a positive whole number");
+  if (["minWinRatePct", "maxProfitConcentrationPct"].includes(key) && number > 100) throw new Error("Percentage must be 0–100");
+  if (["minPositiveWeeks", "minClosedPositions", "minUniqueTokens"].includes(key) &&
+    (!Number.isInteger(number) || number < 1)) throw new Error("Enter a positive whole number");
   return update(({ wallet }) => { wallet[key] = number; });
 }
 
@@ -126,8 +143,20 @@ function toggleEstablished() {
 }
 
 function setAlert(key, value) {
-  if (key === "minQuality" && qualities.includes(value)) {
-    return update(({ alert }) => { alert.minQuality = value; });
+  if (key === "qualities") {
+    const selected = value == null ? [] : Array.isArray(value) ? value : [value];
+    if (selected.some(quality => !qualities.includes(quality))) throw new Error("Unknown whale quality");
+    return update(({ alert }) => {
+      if (!alert.qualities.length && selected.length) alert.enabledAt = Date.now();
+      alert.qualities = qualities.filter(quality => selected.includes(quality));
+    });
+  }
+  if (key === "toggleQuality" && qualities.includes(value)) {
+    return update(({ alert }) => {
+      if (!alert.qualities.length) alert.enabledAt = Date.now();
+      alert.qualities = alert.qualities.includes(value) ? alert.qualities.filter(quality => quality !== value) :
+        [...alert.qualities, value];
+    });
   }
   if (!["enabled", "requireSecurity", "includeUpdates"].includes(key)) throw new Error("Unknown alert setting");
   return update(({ alert }) => {
@@ -178,4 +207,4 @@ function reset(group) {
   });
 }
 
-module.exports = { TIERS, load, loadConfig, initialize, update, toggle, setMinimum, setEarly, earlyDefaults, setWallet, setEstablished, toggleEstablished, setAlert, setWatch, qualities, reset };
+module.exports = { TIERS, load, loadConfig, initialize, update, toggle, setMinimum, setEarly, earlyDefaults, setWallet, setEstablished, toggleEstablished, setAlert, setWatch, qualities, qualityLabels, reset };

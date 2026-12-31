@@ -1,8 +1,45 @@
 const animations = import('/web/animations.js').catch(() => null);
+document.documentElement.classList.add('radar-js');
+
+function applyWalletGroups(root) {
+  for (const group of root.querySelectorAll('[data-wallet-group]')) {
+    try { group.open = localStorage.getItem('radar-group-' + group.dataset.walletGroup) !== 'closed'; }
+    catch { /* Keep the default when storage is unavailable. */ }
+  }
+}
+
+applyWalletGroups(document);
+document.addEventListener('change', event => {
+  if (!event.target.matches('[data-range-unit]')) return;
+  for (const bound of event.target.closest('.bin-range').querySelectorAll('[data-range-bound]')) {
+    bound.textContent = bound.dataset[event.target.value];
+  }
+});
+document.addEventListener('toggle', event => {
+  const key = event.target.dataset?.walletGroup;
+  if (key) try { localStorage.setItem('radar-group-' + key, event.target.open ? 'open' : 'closed'); }
+  catch { /* Group state still applies to the current page. */ }
+}, true);
 
 animations.then(module => module?.enter(document.querySelector('main')));
 
 document.addEventListener('click', async event => {
+  if (event.target.closest('[data-more-open]')) {
+    document.querySelector('.mobile-more')?.showModal();
+    return;
+  }
+  const groups = event.target.closest('[data-wallet-groups]');
+  if (groups) {
+    for (const group of document.querySelectorAll('[data-wallet-group]')) group.open = groups.dataset.walletGroups === 'open';
+    return;
+  }
+  const details = event.target.closest('[data-card-details]');
+  if (details) {
+    const expanded = details.closest('tr').toggleAttribute('data-expanded');
+    details.setAttribute('aria-expanded', String(expanded));
+    details.textContent = expanded ? 'Hide details' : 'Details';
+    return;
+  }
   const button = event.target.closest('[data-copy]');
   if (!button) return;
   try {
@@ -60,6 +97,85 @@ function refreshSelectedRange(root) {
 
 refreshSelectedRange(document);
 
+const pages = new Map();
+const scrollOffsets = new Map();
+let activeNavigation;
+let currentPage = location.href;
+
+function renderPage(html, url, offset) {
+  const updated = new DOMParser().parseFromString(html, 'text/html');
+  const main = updated.querySelector('main#content');
+  if (!main) return false;
+  document.querySelector('main').replaceWith(main);
+  for (const selector of ['.rail nav', '.mobile-nav', '.mobile-more', '.unit-switch']) {
+    const incoming = updated.querySelector(selector);
+    if (incoming) document.querySelector(selector)?.replaceWith(incoming);
+  }
+  document.title = updated.title;
+  document.body.dataset.radarRevision = updated.body.dataset.radarRevision ?? '';
+  applyWalletGroups(main);
+  refreshSelectedRange(main);
+  currentPage = url.href;
+  if (offset != null) window.scrollTo(0, offset);
+  return true;
+}
+
+async function navigate(url, restore = false) {
+  activeNavigation?.abort();
+  const request = new AbortController();
+  activeNavigation = request;
+  scrollOffsets.set(currentPage, window.scrollY);
+  const key = url.pathname + url.search;
+  const cached = pages.get(key);
+  const offset = restore ? scrollOffsets.get(url.href) ?? 0 : 0;
+  if (!restore) history.pushState(null, '', url);
+  const hit = cached && renderPage(cached, url, offset);
+  if (!hit) document.querySelector('main').setAttribute('aria-busy', 'true');
+  try {
+    const response = await fetch(key, { signal: request.signal });
+    if (response.redirected || response.status === 401) {
+      pages.clear();
+      location.replace(url);
+      return;
+    }
+    if (!response.ok) throw new Error('Page unavailable');
+    const html = await response.text();
+    if (request.signal.aborted) return;
+    if (pages.size >= 8) pages.delete(pages.keys().next().value);
+    pages.set(key, html);
+    if (!hit || !document.querySelector('main').contains(document.activeElement)) {
+      if (!renderPage(html, url, hit ? null : offset)) throw new Error('Invalid page');
+    }
+    if (url.hash && !restore) document.getElementById(url.hash.slice(1))?.scrollIntoView();
+  } catch {
+    if (!request.signal.aborted && !hit) location.assign(url);
+  } finally {
+    if (activeNavigation === request) {
+      activeNavigation = null;
+      document.querySelector('main')?.removeAttribute('aria-busy');
+    }
+  }
+}
+
+if (document.querySelector('.mobile-nav')) {
+  history.scrollRestoration = 'manual';
+  document.addEventListener('click', event => {
+    if (event.defaultPrevented || event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    const link = event.target.closest('.rail nav a, .mobile-nav a, .mobile-more a, .unit-switch a, main a');
+    if (!link || link.target || link.hasAttribute('download')) return;
+    const url = new URL(link.href, location.href);
+    if (url.origin !== location.origin || !/^\/web(?:\/(?:early|leaderboard|favorites|pools|alerts|settings|health|wallets\/[^/]+))?$/.test(url.pathname)) return;
+    if (url.pathname === location.pathname && url.search === location.search && url.hash) return;
+    event.preventDefault();
+    navigate(url);
+  });
+  window.addEventListener('popstate', () => navigate(new URL(location.href), true));
+  document.addEventListener('submit', event => {
+    if (event.target.method !== 'dialog') pages.clear();
+  }, true);
+  window.addEventListener('pagehide', () => { pages.clear(); activeNavigation?.abort(); });
+}
+
 const radarState = document.querySelector('[data-radar-state]');
 if (radarState) {
   const stateLabel = { live: 'Live', syncing: 'Syncing', degraded: 'Partial data', offline: 'Worker offline' };
@@ -69,13 +185,13 @@ if (radarState) {
     radarState.dataset.radarState = status;
     radarState.querySelector('.radar-state').textContent = stateLabel[status];
     const time = radarState.querySelector('time');
-    if (updatedAt) time.textContent = new Intl.DateTimeFormat('id-ID', {
+    if (updatedAt && time) time.textContent = new Intl.DateTimeFormat('id-ID', {
       dateStyle: 'medium', timeStyle: 'medium', timeZone: 'Asia/Makassar',
     }).format(new Date(updatedAt)) + ' WITA';
   }
 
   function isUsingPage(main) {
-    return main.querySelector('details[open], :focus') ||
+    return main.querySelector('details[open]:not([data-wallet-group]), :focus') ||
       [...main.querySelectorAll('form input,form select')].some(control => {
         if (control instanceof HTMLSelectElement) {
           return [...control.options].some(option => option.selected !== (option.defaultSelected ||
@@ -86,8 +202,9 @@ if (radarState) {
   }
 
   async function refreshRadar() {
-    if (document.hidden || refreshing) return;
+    if (document.hidden || refreshing || activeNavigation) return;
     refreshing = true;
+    const path = location.href;
     try {
       const response = await fetch(location.origin + '/web/public-status', { signal: AbortSignal.timeout(8000) });
       if (!response.ok) throw new Error('Radar status unavailable');
@@ -105,7 +222,7 @@ if (radarState) {
       if (feed && (new URLSearchParams(location.search).get('page') > 1 || feed.contains(document.activeElement))) return;
 
       const page = await fetch(location.origin + location.pathname + location.search, { signal: AbortSignal.timeout(8000) });
-      if (!page.ok || (!feed && isUsingPage(main))) return;
+      if (!page.ok || path !== location.href || !main.isConnected || (!feed && isUsingPage(main))) return;
       const updated = new DOMParser().parseFromString(await page.text(), 'text/html');
       const next = updated.querySelector('main');
       if (!next) return;
@@ -119,6 +236,7 @@ if (radarState) {
       if (isUsingPage(main)) return;
       const offsets = [...main.querySelectorAll('.scroll')].map(el => el.scrollLeft);
       main.replaceWith(next);
+      applyWalletGroups(next);
       refreshSelectedRange(next);
       next.querySelectorAll('.scroll').forEach((el, index) => { el.scrollLeft = offsets[index] ?? 0; });
       document.body.dataset.radarRevision = updated.body.dataset.radarRevision ?? health.revision;

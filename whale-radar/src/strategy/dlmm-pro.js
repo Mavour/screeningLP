@@ -49,11 +49,21 @@ export function parseProPositions(tx) {
           (accounts.nft_mint && nft_mint.toBase58() !== accounts.nft_mint) || (accounts.owner && owner.toBase58() !== accounts.owner)) continue;
       seen.add(ix);
       const row = events.get(key) ?? { protocol: 'dlmm_pro', pool: accounts.pool, position: key, wallet: owner.toBase58(),
-        nftMint: nft_mint.toBase58(), actions: new Set(), mints: new Set(), added: new Map(), removed: new Map() };
+        nftMint: nft_mint.toBase58(), actions: new Set(), mints: new Set(), added: new Map(), removed: new Map(),
+        proRanges: null, proLiquidity: [] };
       if (row.wallet !== owner.toBase58() || row.pool !== accounts.pool) continue;
       const action = lifecycle[event.name];
       row.actions.add(action);
+      if (action === 'opened') {
+        row.proRanges = event.data.tick_ranges.map(range => ({ lower: range.tick_lower_id, upper: range.tick_upper_id }));
+      }
       if (action === 'added' || action === 'removed') {
+        const bitmap = BigInt(event.data.bitmap.toString());
+        const slots = Array.from({ length: 64 }, (_, slot) => slot).filter(slot => (bitmap & (1n << BigInt(slot))) !== 0n);
+        if (slots.length === event.data.liquidities.length) {
+          row.proLiquidity.push({ action, sqrtPrice: event.data.current_sqrt_price.toString(),
+            slots: slots.map((slot, i) => ({ slot, liquidity: event.data.liquidities[i].toString() })) });
+        }
         for (const [side, amount] of [['x', event.data.amount_x], ['y', event.data.amount_y]]) {
           const mint = accounts['token_' + side + '_mint'];
           if (!isAddress(mint)) continue;

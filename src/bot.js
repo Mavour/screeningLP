@@ -183,10 +183,12 @@ function renderRadarParameters(chatId, messageId, group) {
   const title = group === "early" ? "Early Watch" : "Smart Wallets";
   const config = radarAlertFilters.loadConfig();
   const parameters = config[group];
-  return telegram.show(chatId, "<b>" + title + "</b>", [
+  const qualityPaused = group === "wallet" && !config.alert.qualities.length;
+  return telegram.show(chatId, "<b>" + title + "</b>" + (qualityPaused ? "\nAlert nonaktif karena tidak ada kualitas yang dipilih." : ""), [
     ...Object.entries(parameters).map(([key, value]) => [{ text: key + " · " + value, callback_data: "radar-" + group + ":" + key }]),
-    ...(group === "wallet" ? [radarAlertFilters.qualities.map(quality => ({ text: (config.alert.minQuality === quality ? "✓ " : "") + quality,
-      callback_data: "radar-quality:" + quality }))] : []),
+    ...(group === "wallet" ? radarAlertFilters.qualities.map(quality => [{
+      text: (config.alert.qualities.includes(quality) ? "☑ " : "☐ ") + radarAlertFilters.qualityLabels[quality],
+      callback_data: "radar-quality:" + quality }]) : []),
     [{ text: "Reset " + title, callback_data: "radar-reset:" + group }],
     ...backMenu(),
   ], messageId);
@@ -325,7 +327,7 @@ async function handleCallback(query) {
       return renderRadarAlerts(chatId, messageId);
     }
     if (data.startsWith("radar-quality:")) {
-      radarAlertFilters.setAlert("minQuality", data.split(":")[1]);
+      radarAlertFilters.setAlert("toggleQuality", data.split(":")[1]);
       return renderRadarParameters(chatId, messageId, "wallet");
     }
     if (data.startsWith("radar-watch:")) {
