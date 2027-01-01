@@ -44,9 +44,12 @@ export function publicWatchAddresses(db) {
     ORDER BY w.address`).all();
   const { watch, wallet } = settings.loadConfig();
   const observed = db.prepare('SELECT DISTINCT wallet FROM whale_deposits').pluck().all();
+  const historical = getMeta(db, 'public_screening_enabled') === '1' ?
+    db.prepare("SELECT DISTINCT wallet FROM public_screening WHERE status='historical' AND checked_at>=?").pluck().all(Date.now() - 2 * 86400000)
+      .filter(address => historicalStatus(db, address, wallet).qualified) : [];
   const blocked = new Set(db.prepare('SELECT address FROM wallets WHERE is_blacklisted=1').pluck().all());
   return [...new Set([...publicWatchPools(db), ...watch.token, ...watch.wallet.filter(address => !blocked.has(address)),
-    ...observed.filter(isAddress), ...wallets.filter(row => row.is_favorite ||
+    ...historical.filter(address => !blocked.has(address)), ...observed.filter(isAddress), ...wallets.filter(row => row.is_favorite ||
     smartLpStatus(db, row.address).status === 'verified' ||
     row.current_rank != null && historicalStatus(db, row.address, wallet).qualified).map(row => row.address).filter(isAddress)])];
 }

@@ -29,19 +29,22 @@ export function earlyAssessment(row, options, now = Date.now()) {
 export function earlyPools(db, now = Date.now(), includeAll = false) {
   const { early: options, wallet } = filters.loadConfig();
   const complete = getMeta(db, 'early_watch_state') === 'complete';
-  const observations = db.prepare(`SELECT p.pool,w.address AS wallet FROM positions p JOIN wallets w ON w.address=p.wallet
+  const observations = db.prepare(`SELECT p.pool,w.address AS wallet,'active' AS activity FROM positions p JOIN wallets w ON w.address=p.wallet
     WHERE p.status='open' AND p.last_checked_at>=? AND w.is_blacklisted=0
-    UNION SELECT json_extract(e.detail,'$.pool'),w.address FROM public_activity_events e
+    UNION SELECT json_extract(e.detail,'$.pool'),w.address,
+      CASE WHEN coalesce(json_extract(e.detail,'$.closed'),0)=1 OR json_extract(e.detail,'$.kind')='closed'
+        THEN 'exited' ELSE 'opening' END FROM public_activity_events e
     JOIN wallets w ON w.address=json_extract(e.detail,'$.wallet') WHERE w.is_blacklisted=0 AND e.happened_at>=?
-      AND coalesce(json_extract(e.detail,'$.kind'),'opened')='opened'`).all(now - 15 * 60000, now - 3600000);
+      AND (coalesce(json_extract(e.detail,'$.kind'),'opened') IN ('opened','closed')
+        OR json_extract(e.detail,'$.closed')=1)`).all(now - 15 * 60000, now - 3600000);
   const assessed = new Map();
   const byPool = new Map();
   for (const observation of observations) {
     if (!assessed.has(observation.wallet)) assessed.set(observation.wallet, smartLpStatus(db, observation.wallet, now).status === 'verified' ||
       historicalStatus(db, observation.wallet, wallet, now).qualified);
     if (!assessed.get(observation.wallet)) continue;
-    if (!byPool.has(observation.pool)) byPool.set(observation.pool, new Set());
-    byPool.get(observation.pool).add(observation.wallet);
+    if (!byPool.has(observation.pool)) byPool.set(observation.pool, { active: new Set(), opening: new Set(), exited: new Set() });
+    byPool.get(observation.pool)[observation.activity].add(observation.wallet);
   }
   const sampled = JSON.parse(getMeta(db, 'early_watch') ?? '[]');
   const known = new Set(sampled.map(row => row.address));
@@ -55,8 +58,11 @@ export function earlyPools(db, now = Date.now(), includeAll = false) {
   }
   return sampled.map(row => earlyAssessment(row, options, now))
     .map(row => {
-      const smartWhales = byPool.get(row.address)?.size ?? 0;
-      return { ...row, smartWhales, early: row.early && smartWhales > 0,
+      const activity = byPool.get(row.address);
+      const smartWhales = new Set([...activity?.active ?? [], ...activity?.opening ?? []]).size;
+      return { ...row, smartWhales, activeWhales: activity?.active.size ?? 0, recentOpenings: activity?.opening.size ?? 0,
+        exitedWhales: [...activity?.exited ?? []].filter(wallet => !activity.active.has(wallet)).length,
+        early: row.early && smartWhales > 0,
         confluenceReady: complete && row.confluenceReady && smartWhales > 0 };
     })
     .filter(row => includeAll || row.early)

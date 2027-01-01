@@ -1,6 +1,6 @@
 import { earlyPools } from '../early-watch.js';
 import userSettings from '../../../src/state/radarAlertFilters.store.js';
-import { DAY } from '../config.js';
+import { DAY, SOL, USDC } from '../config.js';
 import { http, parallel, url } from '../clients/http.js';
 import { createProviders } from '../clients/providers.js';
 import { getMeta, leaderboard, replaceLeaderboard, savePublicPosition, setMeta, touchWallet } from '../db.js';
@@ -8,7 +8,8 @@ import { normalizePosition } from '../public-snapshot.js';
 import { isAddress } from '../strategy/instructions.js';
 import { enrollWallets, verification } from './leaderboard.js';
 import { historicalStatus, smartLpStatus } from './smart-lp.js';
-import { closedPerformance, historicalFailures } from './performance.js';
+import { closedPerformance, historicalFailures, performancePeriods } from './performance.js';
+import { solUsdcPool } from './onchain-history.js';
 
 const endpoint = 'https://dlmm.datapi.meteora.ag';
 const emptyActivity = new Map();
@@ -32,6 +33,23 @@ export function resetSmartLpFavorite(db, address) {
 export function publicHistoryProviders(settings, logger, signal, stream) {
   const { candles, positionEvents } = createProviders(settings, logger, signal);
   const request = http('Meteora Smart LP', { rpm: 180, timeout: 8000, retries: 1, signal });
+  let solPool;
+
+  async function solUsdAt(bucket) {
+    if (!solPool) {
+      for (const [x, y] of [[SOL, USDC], [USDC, SOL]]) {
+        const result = await request(url(endpoint, '/pools', {
+          page_size: 20, sort_by: 'tvl:desc', filter_by: 'token_x=' + x + ' && token_y=' + y,
+        }), { ttl: 120000 });
+        solPool = solUsdcPool(result.data ?? []);
+        if (solPool) break;
+      }
+    }
+    if (!isAddress(solPool?.address)) return null;
+    const rows = await candles(solPool.address, '5m', bucket - 300000, bucket - 1000);
+    const price = rows.find(row => row.at === bucket - 300000)?.close;
+    return price > 0 ? (solPool.token_x.address === SOL ? price : 1 / price) : null;
+  }
 
   async function pages(path, query, field, maxSize) {
     const rows = [];
@@ -69,7 +87,8 @@ export function publicHistoryProviders(settings, logger, signal, stream) {
   }
 
   return { closedPositions: (wallet, since) => positions(wallet, 'closed', since),
-    openPositions: wallet => positions(wallet, 'open'), candles, positionEvents, transaction: stream.transaction };
+    openPositions: wallet => positions(wallet, 'open'), candles, positionEvents, solUsdAt,
+    signatures: stream.signatures, transaction: stream.transaction };
 }
 
 async function reviewHistory(reference, wallet, positions, stats, rules, tolerance) {
@@ -187,6 +206,11 @@ export async function discoverPublicSmartLp({ db, settings, providers, reference
 
 export function publicSmartLpReport(db, now = Date.now(), includeDiscovery = false) {
   const health = JSON.parse(getMeta(db, 'public_smart_lp_health') ?? 'null');
+  if (getMeta(db, 'public_screening_enabled') === '1') {
+    const groups = screenedWalletGroups(db, now, {});
+    return { health, leaderboardAt: health?.last_checked ?? null, favorites: [],
+      wallets: [...groups.verified.rows, ...groups.historical.rows, ...(includeDiscovery ? groups.discovery.rows : [])] };
+  }
   const ranked = leaderboard(db);
   const rankedAddresses = new Set(ranked.map(row => row.address));
   const rules = userSettings.loadConfig().wallet;
@@ -208,4 +232,37 @@ export function publicSmartLpReport(db, now = Date.now(), includeDiscovery = fal
       ...outcome(row.address), rank: row.current_rank, score: row.score, pnlSol: row.realized_pnl_sol, roi: row.roi,
       winRate: row.win_rate, closedPositions: row.n_closed, favorite: Boolean(row.is_favorite),
     })), ...discovery.map(outcome)] };
+}
+
+export function screenedWalletGroups(db, now, pages) {
+  const { month, previous } = performancePeriods(now);
+  const base = `WITH categories AS MATERIALIZED (
+    SELECT w.address AS wallet,w.is_favorite AS favorite,w.last_seen_at,s.status,s.net,s.indexed,s.reason,
+      old.status AS previous,
+      CASE WHEN EXISTS (SELECT 1 FROM smart_lp_evaluations e
+        WHERE e.wallet=w.address AND e.cohort='candidate' AND e.status='verified'
+          AND json_extract(e.evidence,'$.onChain')=1 AND e.ends_at+(e.ends_at-e.starts_at)>@now
+          AND NOT EXISTS (SELECT 1 FROM smart_lp_evaluations recent WHERE recent.wallet=e.wallet
+            AND recent.starts_at>e.starts_at AND recent.status NOT IN ('pending','verified'))) THEN 'verified'
+        WHEN s.status='historical' AND s.checked_at>=@fresh THEN 'historical' ELSE 'discovery' END AS category
+    FROM wallets w LEFT JOIN public_screening s ON s.wallet=w.address AND s.month=@month
+    LEFT JOIN public_screening old ON old.wallet=w.address AND old.month=@previous
+    WHERE w.is_blacklisted=0
+  )`;
+  const args = { now, fresh: now - 2 * DAY, month: month[0], previous: previous[0] };
+  const totals = Object.fromEntries(db.prepare(base + ' SELECT category,count(*) AS total FROM categories GROUP BY category')
+    .all(args).map(({ category, total }) => [category, total]));
+  const list = db.prepare(base + ` SELECT * FROM categories WHERE category=@category
+    ORDER BY CASE WHEN category='discovery' THEN favorite ELSE json_extract(net,'$.positiveWeeks') END DESC,
+      json_extract(net,'$.roi') DESC,json_extract(net,'$.drawdown'),json_extract(net,'$.priced') DESC,last_seen_at DESC,wallet
+    LIMIT 24 OFFSET @offset`);
+  return Object.fromEntries(['verified', 'historical', 'discovery'].map(category => {
+    const total = totals[category] ?? 0;
+    const page = Math.max(1, Math.min(Math.ceil(total / 24), Number.parseInt(pages[category], 10) || 1));
+    const rows = list.all({ ...args, category, offset: (page - 1) * 24 }).map(row => ({
+      ...row, historical: category === 'historical', status: category === 'verified' ? 'verified' : row.status ?? 'observed',
+      reasons: [row.reason ?? 'Current WITA month is queued'], net: JSON.parse(row.net ?? 'null'), indexed: JSON.parse(row.indexed ?? 'null'),
+    }));
+    return [category, { rows, total, page }];
+  }));
 }

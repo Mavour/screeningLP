@@ -201,6 +201,14 @@ meter::-webkit-meter-optimum-value { background: var(--accent); }
 .bin-chart-marker { background: var(--loss); }
 .range-unit { display: flex; align-items: center; gap: 8px; font-size: 12px; }
 .range-unit select { width: auto; min-height: 28px; padding-block: 2px; }
+.range-unit { justify-content: flex-end; padding: 6px 8px; }
+.wallet-group > summary { display: flex; align-items: center; gap: 10px; padding: 14px 16px; cursor: pointer; }
+.wallet-group > summary::before { content: '›'; font-size: 18px; }
+.wallet-group[open] > summary::before { transform: rotate(90deg); }
+.wallet-group > summary span:last-child { margin-left: auto; color: var(--muted); }
+.setting-form fieldset { display: grid; gap: 8px; min-width: 0; }
+.setting-form fieldset label.check { display: flex; align-items: center; gap: 8px; }
+.setting-form fieldset input[type=checkbox] { width: auto; margin: 0; }
 .is-out-of-range .range-status { color: var(--loss); }
 .bin-detail-content { margin-top: 8px; }
 .bin-history { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }

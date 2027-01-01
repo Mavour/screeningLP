@@ -2,7 +2,8 @@ import userSettings from '../../../src/state/radarAlertFilters.store.js';
 import { DAY, SOL, finite } from '../config.js';
 import { parallel } from '../clients/http.js';
 import { getMeta } from '../db.js';
-import { historicalFailures } from './performance.js';
+import { historicalFailures, performancePeriods } from './performance.js';
+import { provePosition, verifyOnChainCloses } from './onchain-history.js';
 
 const FIVE_MINUTES = 300000;
 
@@ -139,6 +140,16 @@ export async function evaluateCohort(ctx, summarize, verification, now = Date.no
         record('not_qualified', { reason: 'holdout_pnl_or_activity_filter', observed: inWindow.length });
         return;
       }
+      if (ctx.requireOnChain) {
+        if (openExposure.length) {
+          record('insufficient', { reason: 'end_of_window_open_exposure_unavailable', observed: stats.count });
+          return;
+        }
+        if (!await verifyOnChainCloses(providers, cohort.wallet, cohort.starts_at + 1, cohort.ends_at + 1, inWindow)) {
+          record('insufficient', { reason: 'unreconciled_closed_position_universe', observed: stats.count });
+          return;
+        }
+      }
       let auditedInputs = stats.positions.map(row => [row.indexed, row.tokens]);
       if (!ctx.publicMeteora) {
         const expected = new Set(stats.positions.map(row => row.position_pubkey));
@@ -160,7 +171,13 @@ export async function evaluateCohort(ctx, summarize, verification, now = Date.no
         .map(([position, tokens]) => [position.positionAddress, { position, tokens }]));
       const audits = await parallel(stats.positions, 2, async row => {
         const match = indexed.get(row.position_pubkey);
-        return match ? auditPosition(providers, cohort.wallet, row, match.position, match.tokens) : null;
+        if (!match) return null;
+        const benchmark = await auditPosition(providers, cohort.wallet, row, match.position, match.tokens);
+        if (benchmark && ctx.requireOnChain) {
+          const fees = await provePosition(db, providers, row, cohort.wallet);
+          benchmark.fees = new Map([...fees].map(([signature, fee]) => [signature, fee.sol]));
+        }
+        return benchmark;
       });
       const measured = audits.map(row => row.value).filter(Boolean);
       if (measured.length !== stats.count) {
@@ -180,6 +197,7 @@ export async function evaluateCohort(ctx, summarize, verification, now = Date.no
         closedPnl: stats.pnl, netPnl, roi,
         winRate: stats.winRate, openMarkedAt: now,
         source: ctx.publicMeteora ? 'Meteora + Solana RPC' : 'LP Agent + Meteora + Solana RPC',
+        onChain: ctx.requireOnChain === true,
       });
     } catch (error) {
       record('insufficient', { reason: 'provider_unavailable' });
@@ -192,18 +210,29 @@ export function smartLpStatus(db, wallet, now = Date.now()) {
   const newest = db.prepare(`SELECT * FROM smart_lp_evaluations WHERE wallet=? ORDER BY starts_at DESC LIMIT 1`).get(wallet);
   if (!newest) return { status: 'observed' };
   if (newest.cohort === 'comparison') return { ...newest, status: 'comparison' };
-  if (getMeta(db, 'public_history_cross_check_required') === '1') {
+  if (getMeta(db, 'public_history_cross_check_required') === '1' && getMeta(db, 'public_screening_enabled') !== '1') {
     const state = historicalStatus(db, wallet, userSettings.loadConfig().wallet, now);
     if (!state.qualified) return { ...newest, status: state.review?.status === 'not_qualified' ? 'not_qualified' : 'insufficient' };
   }
   const verified = db.prepare(`SELECT * FROM smart_lp_evaluations WHERE wallet=? AND cohort='candidate' AND status='verified'
-    AND ends_at + (ends_at-starts_at)>? ORDER BY ends_at DESC LIMIT 1`).get(wallet, now);
+    AND ends_at + (ends_at-starts_at)>? AND (?=0 OR json_extract(evidence,'$.onChain')=1)
+    ORDER BY ends_at DESC LIMIT 1`).get(wallet, now, Number(getMeta(db, 'public_screening_enabled') === '1'));
   if (verified && (newest.status === 'pending' || newest.ends_at <= verified.ends_at)) return { ...verified, status: 'verified' };
   if (newest.status === 'verified' && newest.cohort === 'candidate') return { ...newest, status: 'stale' };
   return newest;
 }
 
 export function historicalStatus(db, wallet, rules, now = Date.now()) {
+  if (getMeta(db, 'public_screening_enabled') === '1') {
+    const { month, previous } = performancePeriods(now);
+    const read = db.prepare('SELECT * FROM public_screening WHERE wallet=? AND month=?');
+    const current = read.get(wallet, month[0]);
+    const prior = read.get(wallet, previous[0]);
+    const stats = current?.net ? JSON.parse(current.net) : null;
+    const reasons = stats ? historicalFailures(stats, rules) : [current?.reason ?? 'Current WITA month is queued'];
+    if (current?.status === 'historical' && now - current.checked_at > 2 * DAY) reasons.push('Screening is stale');
+    return { qualified: current?.status === 'historical' && !reasons.length, stats, reasons, previous: prior?.status };
+  }
   const record = JSON.parse(getMeta(db, 'historical:' + wallet) ?? 'null');
   if (!record) return { qualified: false, reasons: ['History not screened'] };
   const stale = now - record.at > 7 * DAY;

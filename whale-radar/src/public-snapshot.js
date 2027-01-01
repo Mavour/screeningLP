@@ -1,7 +1,7 @@
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import bs58 from 'bs58';
 import { PublicKey } from '@solana/web3.js';
-import { SOL, USDC, DAY, PUBLIC_OPENING_MIN_USD, WHALE_DEPOSIT_USD, finite } from './config.js';
+import { SOL, USDC, DAY, finite } from './config.js';
 import { http, parallel, url } from './clients/http.js';
 import { marketMint, normalizePool } from './clients/providers.js';
 import { getMeta, latestPools, openDb, refreshProfile, savePublicOpening, savePublicPosition, setMeta, snapshot, touchWallet } from './db.js';
@@ -73,8 +73,8 @@ export function serializePublicOpening(event, wallet, signature, timestamp) {
   };
 }
 
-export function publicStreamProviders(signal) {
-  const liveSolana = http('solana public live RPC', { rpm: 180, timeout: 6500, retries: 1, signal });
+export function publicStreamProviders(signal, rpcRpm = 180) {
+  const liveSolana = http('solana public RPC', { rpm: rpcRpm, timeout: 6500, retries: 1, signal });
   const liveMeteora = http('meteora public live API', { rpm: 120, timeout: 6500, retries: 1, signal });
   const rpcUrl = process.env.RADAR_PUBLIC_RPC_URL || rpcEndpoint;
   let id = 0;
@@ -180,7 +180,7 @@ async function verifyStoredOpenings({ db, providers, logger, signal }, now) {
     for (const [i, { signature, position }] of pending.entries()) {
       const amount = results[i].value ?? null;
       const { changes } = update.run(now, amount, signature, position);
-      if (changes && amount >= PUBLIC_OPENING_MIN_USD) qualified = true;
+      if (changes && amount != null) qualified = true;
     }
     if (qualified) setMeta(db, 'public_last_verified_at', Date.now());
   }).immediate();
@@ -303,7 +303,7 @@ async function samplePoolWhales(db, groups, now) {
     const unique = positions.filter(row => row.isClosed === false)
       .map(row => normalizePosition(row, pair, owner, new Map(), now));
     const total = unique.reduce((sum, row) => sum + (row.deposit_usd ?? 0), 0);
-    return total > WHALE_DEPOSIT_USD ? { group, owner, total, positions: unique } : null;
+    return unique.length ? { group, owner, total, positions: unique } : null;
   });
   const buckets = new Map(groups.map(([name]) => [name, []]));
   for (const item of candidates.map(row => row.value).filter(Boolean)) buckets.get(item.group).push(item);
@@ -402,7 +402,7 @@ async function qualifyingOpenings(positions, observed) {
   }
   const eligible = [...groups.values()].flatMap(rows => {
     const depositUsd = rows.reduce((sum, row) => sum + (row.deposit_usd ?? 0), 0);
-    return depositUsd >= PUBLIC_OPENING_MIN_USD ? rows.map(row => ({ row, depositUsd })) : [];
+    return rows.map(row => ({ row, depositUsd }));
   });
   const results = await parallel(eligible.slice(0, 24), 4, async ({ row, depositUsd }) => {
     const result = await get('/positions/' + row.position_pubkey + '/historical', addEventsQuery);

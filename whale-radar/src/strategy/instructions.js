@@ -194,3 +194,36 @@ export function closureEvents(tx) {
   }
   return [...closures.values()];
 }
+
+export function positionCashflows(tx, position, pool, wallet) {
+  const amounts = new Map();
+  let closed = false;
+  let opened = false;
+  for (const { instruction, children } of scope(tx)) {
+    const decoded = decodeInstruction(instruction);
+    if (!decoded || decoded.accounts.position !== position) continue;
+    const { name, accounts } = decoded;
+    if (accounts.lb_pair && accounts.lb_pair !== pool) return null;
+    if (name.startsWith('close_position')) {
+      if (!closureEvents(tx).some(row => row.position === position && row.owner === wallet)) return null;
+      closed = true;
+      continue;
+    }
+    if (name.startsWith('initialize_position')) {
+      if (accounts.owner !== wallet) return null;
+      opened = true;
+      continue;
+    }
+    const kind = name.startsWith('add_liquidity') ? 'add' : /^remove_(?:all_)?liquidity/.test(name) ? 'remove' :
+      name.startsWith('claim_fee') ? 'claim_fee' : null;
+    if (!kind || accounts.sender !== wallet) return null;
+    // Fee-on-transfer tokens and missing inner instructions require separate net transfer evidence.
+    if (children.some(ix => ix.program === 'spl-token-2022') || !children.length) return null;
+    const forKind = amounts.get(kind) ?? new Map();
+    for (const [mint, amount] of transfers(children, accounts, kind !== 'add')) {
+      forKind.set(mint, (forKind.get(mint) ?? 0n) + amount);
+    }
+    amounts.set(kind, forKind);
+  }
+  return { amounts, closed, opened };
+}

@@ -120,6 +120,24 @@ const migrations = [
   CREATE VIEW current_position_observations AS
     SELECT position_pubkey FROM positions WHERE status='open';
   CREATE INDEX positions_wallet_closed ON positions(wallet,closed_at) WHERE status='closed';`,
+  `CREATE TABLE public_screening (
+    wallet TEXT NOT NULL REFERENCES wallets(address), month INTEGER NOT NULL,
+    checked_at INTEGER NOT NULL, due_at INTEGER NOT NULL, attempts INTEGER NOT NULL,
+    status TEXT NOT NULL, reason TEXT, indexed TEXT, net TEXT,
+    PRIMARY KEY(wallet,month)
+  );
+  CREATE INDEX public_screening_due ON public_screening(month,due_at);
+  CREATE INDEX public_screening_status ON public_screening(month,status);
+  CREATE TABLE public_position_proofs (
+    position TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, fees TEXT NOT NULL
+  );
+  CREATE INDEX public_wallet_order ON wallets(is_blacklisted,last_seen_at DESC,address);
+  DROP VIEW whale_deposits;
+  CREATE VIEW whale_deposits AS
+    SELECT p.wallet,p.pool,sum(p.deposit_usd) AS deposit_usd,count(*) AS active_positions
+    FROM positions p JOIN wallets w ON w.address=p.wallet WHERE p.status='open' AND w.is_blacklisted=0
+    GROUP BY p.wallet,p.pool HAVING sum(p.deposit_usd)>
+      coalesce((SELECT CAST(value AS REAL) FROM metadata WHERE key='public_tracking_min_usd'),${WHALE_DEPOSIT_USD});`,
 ];
 
 const positionFields = [
@@ -237,11 +255,12 @@ export function savePublicOpening(db, event) {
     .run(event.signature, event.position, event.timestamp, JSON.stringify(event));
 }
 
-export function publicActivity(db) {
+export function publicActivity(db, { wallet = null, limit = -1 } = {}) {
+  const minimum = getMeta(db, 'public_screening_enabled') === '1' ? 0 : PUBLIC_OPENING_MIN_USD;
   return db.prepare(`SELECT e.detail FROM public_activity_events e
     JOIN wallets w ON w.address=json_extract(e.detail,'$.wallet') AND w.is_blacklisted=0
-    WHERE json_extract(e.detail,'$.openingDepositUsd')>=?
-    ORDER BY e.happened_at DESC, e.signature, e.position`).all(PUBLIC_OPENING_MIN_USD)
+    WHERE json_extract(e.detail,'$.openingDepositUsd')>=? AND (? IS NULL OR w.address=?)
+    ORDER BY e.happened_at DESC, e.signature, e.position LIMIT ?`).all(minimum, wallet, wallet, limit)
     .map(row => JSON.parse(row.detail));
 }
 

@@ -1,9 +1,11 @@
 import pino from 'pino';
+import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import userSettings from '../../src/state/radarAlertFilters.store.js';
 import { refreshEarlyWatch } from './early-watch.js';
 import { config, finite } from './config.js';
 import { getMeta, openDb, setMeta } from './db.js';
-import { discoverPublicSmartLp, hasPendingSmartLpFavorites, publicHistoryProviders } from './discovery/public-leaderboard.js';
+import { publicHistoryProviders } from './discovery/public-leaderboard.js';
+import { screenDueWallets } from './discovery/screening-queue.js';
 import { summarize, verification } from './discovery/leaderboard.js';
 import { evaluateCohort } from './discovery/smart-lp.js';
 import { assertPublicDatabase, publicDatabasePath, publicStreamProviders, refreshPublicMarket, refreshPublicSnapshot } from './public-snapshot.js';
@@ -27,19 +29,38 @@ async function start() {
   const settings = config();
   const ctx = { db, logger, startedAt: Date.now() - 10 * 60000, signal: controller.signal, providers: publicStreamProviders(controller.signal),
     settings: { mock: false, webhookUrl: '', concurrency: 2 } };
-  const reference = settings.lpKey ? createProviders(settings, logger, controller.signal) : null;
-  setMeta(db, 'public_history_cross_check_required', '1');
-  const smartContext = { db, logger, settings, publicMeteora: true, signal: controller.signal,
-    providers: publicHistoryProviders(settings, logger, controller.signal, ctx.providers),
-    referenceOpenPositions: reference?.openPositions,
-    referenceClosedPositions: reference?.closedPositions ?? null };
+  const webOnly = process.argv.includes('--web-only');
+  const smartContext = { db, logger, settings, publicMeteora: true, requireOnChain: true, signal: controller.signal,
+    providers: publicHistoryProviders(settings, logger, controller.signal, publicStreamProviders(controller.signal, 60)) };
   let web;
-  if (process.argv.includes('--web') && settings.web) {
+  let eventLoop;
+  if (webOnly || (process.argv.includes('--web') && settings.web)) {
     try {
       const providers = createProviders({ ...settings, rpcUrl: settings.rpcUrl ||
         (settings.heliusKey ? '' : process.env.RADAR_PUBLIC_RPC_URL || 'https://solana-rpc.publicnode.com') }, logger, controller.signal);
       const archive = createProviders({ ...settings, rpcUrl: 'https://api.mainnet-beta.solana.com' }, logger, controller.signal);
-      web = createWeb({ db, settings, tools: positionTools(providers, settings, archive) });
+      eventLoop = monitorEventLoopDelay({ resolution: 20 });
+      eventLoop.enable();
+      const samples = new Map();
+      const diagnostics = {
+        record(route, duration) {
+          if (!['/web/login', '/web', '/web/wallets/:address', '/web/leaderboard'].includes(route)) return;
+          const recent = samples.get(route) ?? [];
+          recent.push(duration);
+          if (recent.length > 200) recent.shift();
+          samples.set(route, recent);
+        },
+        snapshot() {
+          return { memory: process.memoryUsage(), cpu: process.cpuUsage(), eventLoopP95Ms: eventLoop.percentile(95) / 1e6,
+            eventLoopUtilization: performance.eventLoopUtilization().utilization,
+            latency: Object.fromEntries([...samples].map(([route, recent]) => {
+              const sorted = [...recent].sort((a, b) => a - b);
+              return [route, { count: sorted.length, p50Ms: sorted[Math.ceil(sorted.length * .5) - 1],
+                p95Ms: sorted[Math.ceil(sorted.length * .95) - 1] }];
+            })) };
+        },
+      };
+      web = createWeb({ db, settings, tools: positionTools(providers, settings, archive), diagnostics });
       await web.listen({ host: '127.0.0.1', port: settings.webPort });
       logger.info({ port: settings.webPort }, 'Public Radar dashboard listening');
     } catch (error) {
@@ -48,6 +69,19 @@ async function start() {
       throw error;
     }
   }
+  if (webOnly) {
+    const closeWeb = async () => {
+      controller.abort();
+      eventLoop.disable();
+      await web.close();
+      db.close();
+    };
+    process.once('SIGINT', closeWeb);
+    process.once('SIGTERM', closeWeb);
+    return;
+  }
+  db.prepare("DELETE FROM metadata WHERE key='public_history_cross_check_required'").run();
+  setMeta(db, 'public_screening_enabled', '1');
   let stream = 'idle';
   let stopping = false;
   let rotation = 0;
@@ -85,6 +119,8 @@ async function start() {
   heartbeat();
   schedule('stream subscriptions', 12000, async () => {
     heartbeat();
+    const { filters } = userSettings.loadConfig();
+    setMeta(db, 'public_tracking_min_usd', Math.min(...Object.values(filters).map(rule => rule.minDepositUsd)));
     await watcher.sync();
   });
   schedule('recent DLMM subscriptions', 120000, async () => {
@@ -125,14 +161,9 @@ async function start() {
       throw error;
     }
   });
-  let lastSmartScan = 0;
-  schedule('Smart LP discovery', 60000, async () => {
-    const favoriteQueued = hasPendingSmartLpFavorites(db);
-    if (!favoriteQueued && Date.now() - lastSmartScan < settings.discoveryMs) return;
-    const result = await discoverPublicSmartLp(smartContext);
-    if (result) lastSmartScan = result.finishedAt;
-  }, 5000);
-  schedule('Smart LP follow-up', settings.discoveryMs, () => evaluateCohort(smartContext, summarize, verification), 10000);
+  schedule('Smart LP screening queue', 2000, () => screenDueWallets(smartContext), 5000);
+  schedule('Smart LP on-chain proofs', 5000, () => screenDueWallets(smartContext, Date.now(), true), 7000);
+  schedule('Smart LP follow-up', 60000, () => evaluateCohort(smartContext, summarize, verification), 10000);
   logger.info({ discoveryMinutes: minutes }, 'Public Radar worker started');
 
   const close = async () => {
@@ -140,6 +171,7 @@ async function start() {
     stopping = true;
     for (const job of jobs) clearTimeout(job.timer);
     controller.abort();
+    eventLoop?.disable();
     setMeta(db, 'public_stream_state', 'stopped');
     setMeta(db, 'public_worker_heartbeat', 0);
     setTimeout(() => process.exit(0), 8000).unref();

@@ -11,10 +11,16 @@ function applyWalletGroups(root) {
 applyWalletGroups(document);
 document.addEventListener('change', event => {
   if (!event.target.matches('[data-range-unit]')) return;
-  for (const bound of event.target.closest('.bin-range').querySelectorAll('[data-range-bound]')) {
-    bound.textContent = bound.dataset[event.target.value];
-  }
+  applyRangeUnit(event.target.closest('[data-position-table]'));
 });
+
+function applyRangeUnit(root) {
+  const unit = root?.querySelector('[data-range-unit]')?.value;
+  if (!unit) return;
+  for (const bound of root.querySelectorAll('[data-range-bound]')) {
+    bound.textContent = bound.dataset[unit === 'pct' && bound.dataset.reference !== '1' ? 'bin' : unit];
+  }
+}
 document.addEventListener('toggle', event => {
   const key = event.target.dataset?.walletGroup;
   if (key) try { localStorage.setItem('radar-group-' + key, event.target.open ? 'open' : 'closed'); }
@@ -73,6 +79,7 @@ async function refreshBins(details, preload = false) {
     const cell = details.closest('.position-range');
     cell.querySelector('.bin-range')?.remove();
     details.insertAdjacentHTML('beforebegin', data.range);
+    applyRangeUnit(details.closest('[data-position-table]'));
     cell.querySelector('.range-strategy').innerHTML = data.strategy;
     chart.innerHTML = data.chart;
     details.dataset.loadedAt = String(Date.now());
@@ -190,17 +197,6 @@ if (radarState) {
     }).format(new Date(updatedAt)) + ' WITA';
   }
 
-  function isUsingPage(main) {
-    return main.querySelector('details[open]:not([data-wallet-group]), :focus') ||
-      [...main.querySelectorAll('form input,form select')].some(control => {
-        if (control instanceof HTMLSelectElement) {
-          return [...control.options].some(option => option.selected !== (option.defaultSelected ||
-            (!control.querySelector('[selected]') && option === control.options[0])));
-        }
-        return control.type === 'checkbox' ? control.checked !== control.defaultChecked : control.value !== control.defaultValue;
-      });
-  }
-
   async function refreshRadar() {
     if (document.hidden || refreshing || activeNavigation) return;
     refreshing = true;
@@ -218,27 +214,17 @@ if (radarState) {
         refreshSelectedRange(main);
       }
       const feed = main.querySelector('[data-live-feed]');
-      if (health.revision === document.body.dataset.radarRevision || (isUsingPage(main) && !feed)) return;
+      if (health.revision === document.body.dataset.radarRevision || !feed) return;
       if (feed && (new URLSearchParams(location.search).get('page') > 1 || feed.contains(document.activeElement))) return;
 
       const page = await fetch(location.origin + location.pathname + location.search, { signal: AbortSignal.timeout(8000) });
-      if (!page.ok || path !== location.href || !main.isConnected || (!feed && isUsingPage(main))) return;
+      if (!page.ok || path !== location.href || !main.isConnected) return;
       const updated = new DOMParser().parseFromString(await page.text(), 'text/html');
       const next = updated.querySelector('main');
       if (!next) return;
-      if (feed) {
-        const incoming = next.querySelector('[data-live-feed]');
-        if (!incoming || feed.contains(document.activeElement)) return;
-        patchFeed(feed, incoming);
-        document.body.dataset.radarRevision = updated.body.dataset.radarRevision ?? health.revision;
-        return;
-      }
-      if (isUsingPage(main)) return;
-      const offsets = [...main.querySelectorAll('.scroll')].map(el => el.scrollLeft);
-      main.replaceWith(next);
-      applyWalletGroups(next);
-      refreshSelectedRange(next);
-      next.querySelectorAll('.scroll').forEach((el, index) => { el.scrollLeft = offsets[index] ?? 0; });
+      const incoming = next.querySelector('[data-live-feed]');
+      if (!incoming || feed.contains(document.activeElement)) return;
+      patchFeed(feed, incoming);
       document.body.dataset.radarRevision = updated.body.dataset.radarRevision ?? health.revision;
     } catch {
       updateStatus('degraded');
@@ -247,7 +233,7 @@ if (radarState) {
     }
   }
 
-  setInterval(refreshRadar, 8000);
+  setInterval(refreshRadar, 20000);
   document.addEventListener('visibilitychange', refreshRadar);
 }
 

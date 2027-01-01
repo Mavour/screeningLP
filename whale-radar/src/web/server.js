@@ -16,7 +16,7 @@ import { getMeta, latestPools, publicActivity, publicOpening, scheduleWallet, to
 import { trending, whalePools } from '../intel/pools.js';
 import { isAddress, isSignature } from '../strategy/instructions.js';
 import { smartLpStatus } from '../discovery/smart-lp.js';
-import { publicSmartLpReport, resetSmartLpFavorite } from '../discovery/public-leaderboard.js';
+import { publicSmartLpReport, resetSmartLpFavorite, screenedWalletGroups } from '../discovery/public-leaderboard.js';
 import { closedPerformance, performancePeriods } from '../discovery/performance.js';
 import { agentDormSnapshot, publicHealth, radarReport } from '../radar-report.js';
 import { classifyOpeningMarket } from '../opening-market.js';
@@ -256,8 +256,14 @@ function evidencePanels(db, req, address) {
 
 function smartLeaderboard(db, req) {
   if (req.publicMode) {
-    const { health, leaderboardAt, wallets, favorites } = publicSmartLpReport(db, Date.now(), true);
-    const coverage = health ? num(health.measured) + ' / ' + num(health.candidates) + ' wallets measured · ' +
+    const continuous = getMeta(db, 'public_screening_enabled') === '1';
+    const { health, leaderboardAt, wallets, favorites } = continuous ?
+      { health: JSON.parse(getMeta(db, 'public_smart_lp_health') ?? 'null'), wallets: [], favorites: [] } :
+      publicSmartLpReport(db, Date.now(), true);
+    const coverage = continuous && health ? num(health.measured, 0) + ' / ' + num(health.candidates, 0) +
+      ' checked this WITA month · ' + num(health.backlog, 0) + ' due · ' + num(health.incomplete, 0) + ' awaiting retry · ETA ' +
+      (health.etaSeconds == null ? 'N/A' : num(Math.ceil(health.etaSeconds / 60), 0) + ' min') :
+      health ? num(health.measured) + ' / ' + num(health.candidates) + ' wallets measured · ' +
       num(health.incomplete) + ' incomplete' + (Number.isFinite(health.eligible) ? ' · ' + num(health.eligible) + ' eligible' : '') +
       ' · scan ' + raw(health.state) + ' · ' + num(health.windowDays) + ' days · minimum ' + num(health.minClosed) + ' closes' : '';
     const empty = { running: 'Smart LP scan in progress. Rankings appear when the scan finishes.',
@@ -268,36 +274,41 @@ function smartLeaderboard(db, req) {
     const minimumSample = radarAlertFilters.loadConfig().wallet.minClosedPositions;
     const now = Date.now();
     const period = performancePeriods(now).month;
+    const screened = continuous ? screenedWalletGroups(db, now, req.query) : null;
     const groups = [
       ['verified', 'Forward Verified', wallets.filter(row => row.status === 'verified')],
       ['historical', 'Historically Qualified', wallets.filter(row => row.historical && row.status !== 'verified')],
       ['discovery', 'Discovery', [...wallets.filter(row => !row.historical && row.status !== 'verified'), ...favorites]],
     ];
     const rankings = groups.map(([key, title, rows]) => {
-      const pageNumber = Math.max(1, Math.min(Math.ceil(rows.length / 24), Number.parseInt(req.query[key], 10) || 1));
-      const entries = rows.slice((pageNumber - 1) * 24, pageNumber * 24).map(row => {
-        const stats = walletPerformance(db, row.wallet, period);
+      const total = screened?.[key].total ?? rows.length;
+      const pageNumber = screened?.[key].page ?? Math.max(1, Math.min(Math.ceil(total / 24), Number.parseInt(req.query[key], 10) || 1));
+      const entries = (screened?.[key].rows ?? rows.slice((pageNumber - 1) * 24, pageNumber * 24)).map(row => {
+        const stats = row.indexed ?? walletPerformance(db, row.wallet, period);
         return [linkWallet(row.wallet, req, 'closed') + (row.favorite ? ' <span title="Favorite">★</span>' : ''),
-          performanceMoney(req, db, stats), pct(stats.roi == null ? null : stats.roi * 100),
-          pct(stats.winRate == null ? null : stats.winRate * 100), coverageText(stats),
-          favoriteStatus[row.status] ?? verificationLabel(row),
-          escape(row.reasons?.join(' · ') || (stats.priced < minimumSample ? 'Monthly sample still small' : '–'))];
+          performanceMoney(req, db, stats), ...(continuous ? [row.net ? performanceMoney(req, db, row.net) : 'N/A'] : []),
+          pct((row.net ?? stats).roi == null ? null : (row.net ?? stats).roi * 100),
+          pct((row.net ?? stats).winRate == null ? null : (row.net ?? stats).winRate * 100), coverageText(stats),
+          row.status === 'historical' ? 'Historically Qualified' : favoriteStatus[row.status] ?? verificationLabel(row),
+          escape(row.reasons?.join(' · ') || (stats.priced < minimumSample ? 'Monthly sample still small' : '–')) +
+          (row.previous === 'historical' ? '<small class="cell-secondary">Previous WITA month · Historically Qualified</small>' : '')];
       });
       const link = (offset, label) => {
         const url = new URL(req.url, 'http://localhost');
         url.searchParams.set(key, pageNumber + offset);
         return '<a href="' + escape(url.pathname + url.search) + '">' + label + '</a>';
       };
-      return '<details class="panel wallet-group" data-wallet-group="' + key + '" open><summary>' + title + ' · ' + num(rows.length) +
-        '</summary>' + table(['Wallet','Indexed PnL this month','ROI','Win rate','Closes priced','Smart LP status','Evidence'], entries) +
-        (rows.length > 24 ? '<nav class="tabs" aria-label="' + title + ' pages">' + (pageNumber > 1 ? link(-1, 'Previous') : '') +
-          (pageNumber * 24 < rows.length ? link(1, 'Next') : '') + '</nav>' : '') + '</details>';
+      return '<details class="panel wallet-group" data-wallet-group="' + key + '" open><summary><span>' + title +
+        '</span><span>' + num(total, 0) + '</span></summary>' +
+        table(['Wallet','Indexed PnL this month', ...(continuous ? ['Net after gas'] : []),'ROI','Win rate','Closes priced','Smart LP status','Evidence'], entries) +
+        (total > 24 ? '<nav class="tabs" aria-label="' + title + ' pages">' + (pageNumber > 1 ? link(-1, 'Previous') : '') +
+          (pageNumber * 24 < total ? link(1, 'Next') : '') + '</nav>' : '') + '</details>';
     }).join('');
     return '<p class="source-note">Radar ranks Solana wallets using closed-position PnL from Meteora. ' +
       'Each ranked candidate is evaluated on a separate follow-up period.</p>' +
       (coverage ? '<p class="source-note">' + coverage + (leaderboardAt ? ' · ranked ' + when(leaderboardAt) : '') + '</p>' : '') +
       '<div class="leaderboard-results">' +
-      (!wallets.some(row => row.historical || row.status === 'verified') ?
+      (!continuous && !wallets.some(row => row.historical || row.status === 'verified') ?
         '<p>' + (empty[health?.state] ?? 'Waiting for the first Smart LP scan.') + '</p>' : '') +
       '<div class="tabs"><button type="button" data-wallet-groups="open">Expand All</button>' +
       '<button type="button" data-wallet-groups="closed">Collapse All</button></div>' + rankings + '</div>';
@@ -410,7 +421,8 @@ function binRange(position, market, lastObserved = false) {
       const id = i === 0 ? left : right;
       const cap = capAtBin(id);
       return '<span class="range-endpoint">' + cap + '<span data-range-bound data-pct="' + escape(label) +
-        '" data-price="' + escape(displayPrice(id)) + '" data-bin="' + escape(binLabel(id)) + '">' + label + '</span></span>';
+        '" data-reference="' + (active != null && step > 0 ? '1' : '0') + '" data-price="' + escape(displayPrice(id)) +
+        '" data-bin="' + escape(binLabel(id)) + '">' + label + '</span></span>';
     }).join('') + '</div>' +
     '<div class="range-track" role="img" aria-label="' + escape((single ? 'Bin ' + lo : 'Bins ' + lo + ' to ' + hi) +
       (active == null ? '' : ', active bin ' + active) + ', ' + (lastObserved ? 'Last observation · ' : '') + state) + '">' +
@@ -420,9 +432,7 @@ function binRange(position, market, lastObserved = false) {
     (single ? '' : '<i class="range-end" title="' + binLabel(right) + '" style="--x:' + offset(right) + '"></i>') +
     (active == null ? '' : '<i class="range-marker" title="Active bin ' + active + '" style="--x:' + offset(active) + '"></i>') +
     '</div><small><span class="range-status">' + (lastObserved ? 'Last observation · ' : '') + state + '</span>' +
-    (active == null ? '' : ' · Active bin ' + num(active, 0)) + '</small>' +
-    '<label class="range-unit">Range unit <select data-range-unit><option value="pct">%</option>' +
-    '<option value="price">Price</option><option value="bin">Bin</option></select></label></div>';
+    (active == null ? '' : ' · Active bin ' + num(active, 0)) + '</small></div>';
 }
 
 function liquidityChart(position, bins, observedAt, metric = 'Relative position liquidity') {
@@ -595,20 +605,30 @@ function walletDetail(db, req, w, csrf, canReadBins) {
     '<label class="check"><input type="checkbox" name="favorite" value="1"' + (w.is_favorite ? ' checked' : '') + '>Favorite</label>' +
     '<label class="check"><input type="checkbox" name="blacklist" value="1"' + (w.is_blacklisted ? ' checked' : '') +
     '>Blacklist</label><button>Save</button></form>';
-  const breakdown = labels.map(label => {
-    const value = profile?.['pct_' + label.toLowerCase()];
+  const strategies = { SPOT: 'Spot', CURVE: 'Curve', BIDASK: 'Bid–Ask', WAVE: 'Wave', MIXED: 'Mixed',
+    CUSTOM: 'Custom', UNKNOWN: 'Unknown' };
+  const distribution = db.prepare(`SELECT CASE UPPER(strategy_label) WHEN 'SPOT' THEN 'SPOT' WHEN 'CURVE' THEN 'CURVE'
+    WHEN 'BIDASK' THEN 'BIDASK' WHEN 'BID-ASK' THEN 'BIDASK' WHEN 'WAVE' THEN 'WAVE' WHEN 'MIXED' THEN 'MIXED'
+    WHEN 'CUSTOM' THEN 'CUSTOM' WHEN 'CUSTOM REBALANCE' THEN 'CUSTOM' ELSE 'UNKNOWN' END AS strategy,count(*) AS total
+    FROM positions WHERE wallet=? GROUP BY 1`).all(w.address);
+  const counts = new Map(distribution.map(row => [row.strategy,row.total]));
+  const sample = distribution.reduce((total, row) => total + row.total, 0);
+  const breakdown = Object.entries(strategies).map(([key, label]) => {
+    const value = sample ? 100 * (counts.get(key) ?? 0) / sample : null;
     return '<label>' + label + ' ' + pct(value) + '<progress max="100" value="' + (value ?? 0) + '"></progress></label>';
   }).join('');
   const stats = '<div class="profile"><section>' + breakdown + '</section><section>' +
+    '<div>Strategy coverage ' + (sample - (counts.get('UNKNOWN') ?? 0)) + '/' + sample + '</div>' +
     '<div>Average width ' + pct(profile?.avg_width_pct) + '</div><div>One-sided ' + pct(profile?.pct_one_sided) +
-    '</div><div>Observed in range ' + pct(profile?.pct_time_in_range) + '</div><div>Average hold ' + num(averages.hold) +
-    ' min</div><div>Average deposit ' + money(req, db, averages.size) + '</div></section></div>';
+    '</div><div>Observed in range ' + pct(profile?.pct_time_in_range) + '</div><div>Average hold ' +
+    (averages.hold == null ? 'N/A' : Math.floor(averages.hold / 1440) + ' d ' + Math.floor(averages.hold % 1440 / 60) + ' h') +
+    '</div><div>Average deposit ' + money(req, db, averages.size) + '</div></section></div>';
   const links = '<nav class="tabs">' + [['open','Active'],['closed','Closed'],['alerts','Alerts']].map(([v, label]) =>
     '<a ' + (v === tab ? 'aria-current="page" ' : '') + 'href="?tab=' + v + '&amp;unit=' + unit + '">' + label + '</a>').join('') + '</nav>';
   const pool = new Map(latestPools(db).map(p => [p.address, p]));
   let rows;
   if (tab === 'alerts') {
-    rows = req.publicMode ? publicActivityTable(req, publicActivity(db).filter(row => row.wallet === w.address), pool) :
+    rows = req.publicMode ? publicActivityTable(req, publicActivity(db, { wallet: w.address, limit: 200 }), pool) :
       alertsTable(db, req, db.prepare('SELECT * FROM alerts WHERE wallet=? AND sent_at IS NOT NULL ORDER BY id DESC LIMIT 200').all(w.address));
   } else {
     const total = db.prepare('SELECT count(*) FROM positions WHERE wallet=? AND status=?').pluck().get(w.address, tab);
@@ -647,7 +667,11 @@ function walletDetail(db, req, w, csrf, canReadBins) {
         totals.net_sol == null ? 'N/A' : num(totals.net_sol) + ' SOL', money(req, db, totals.current_sol),
         money(req, db, totals.fees_sol) + ' / ' + money(req, db, totals.unclaimed_sol)]);
     }
-    rows = table(['Pool','FDV / TVL','Strategy / range','PnL','Opened / age','Deposits','Withdrawals','Net deposit','Current LP','Claimed / unclaimed'], rendered, true);
+    const relative = tab === 'open' && positions.some(p => p.active_bin_id != null && p.bin_step > 0);
+    rows = '<section data-position-table>' + (positions.length ? '<label class="range-unit">Range unit <select data-range-unit>' +
+      (relative ? '<option value="pct">%</option>' : '') + '<option value="price">Price</option>' +
+      '<option value="bin"' + (relative ? '' : ' selected') + '>Bin</option></select></label>' : '') +
+      table(['Pool','FDV / TVL','Strategy / range','PnL','Opened / age','Deposits','Withdrawals','Net deposit','Current LP','Claimed / unclaimed'], rendered, true) + '</section>';
     const pagination = (offset, label) => '<a href="?tab=' + tab + '&amp;unit=' + unit + '&amp;page=' + (pageNumber + offset) + '">' + label + '</a>';
     if (total > 50) rows += '<nav class="tabs" aria-label="Position pages">' + (pageNumber > 1 ? pagination(-1, 'Previous') : '') +
       (pageNumber * 50 < total ? pagination(1, 'Next') : '') + '</nav>';
@@ -660,11 +684,8 @@ function walletDetail(db, req, w, csrf, canReadBins) {
       pct(row.winRate == null ? null : row.winRate * 100), coverageText(row)];
   }));
   const job = req.publicMode && db.prepare('SELECT attempts FROM wallet_jobs WHERE wallet=?').get(w.address);
-  const coverage = req.publicMode && JSON.parse(getMeta(db, 'public_profile_coverage:' + w.address) ?? 'null');
   const scope = (job ? '<p class="source-note" role="status">' + (job.attempts ? 'Profile data partial · refresh will retry' :
-    'Profile refresh queued') + '</p>' : '') + (coverage ? '<p class="source-note">Active positions · Meteora ' +
-    num(coverage.meteora, 0) + ' · LP Agent ' + num(coverage.lpAgent, 0) + ' · Matched ' + num(coverage.matched, 0) +
-    ' · ' + when(coverage.at) + '</p>' : '') + performance + stats + evidencePanels(db, req, w.address);
+    'Profile refresh queued') + '</p>' : '') + performance + stats + evidencePanels(db, req, w.address);
   return '<p class="mono address">' + walletAddress(w.address, true) + '</p>' + editor +
     (opening ? openingDetails(opening, selected, pool.get(opening.pool)) : '') + scope + links + rows;
 }
@@ -692,7 +713,7 @@ function exportStatement(db, table, publicSnapshot) {
   return db.prepare('SELECT * FROM ' + table);
 }
 
-export function createWeb({ db, settings, tools }) {
+export function createWeb({ db, settings, tools, diagnostics }) {
   const hash = settings.webPassword;
   if (!settings.webUser || !/^\$2[aby]\$(0[4-9]|1[0-4])\$[./A-Za-z0-9]{53}$/.test(hash)) {
     throw new Error('WEB_USER and WEB_PASSWORD (bcrypt hash) are required');
@@ -702,6 +723,9 @@ export function createWeb({ db, settings, tools }) {
   const token = address => createHmac('sha256', csrfSecret).update(address).digest('hex');
   const binCache = new Map();
   const app = Fastify({ bodyLimit: 16384 });
+  if (diagnostics) app.addHook('onResponse', async (req, reply) => {
+    diagnostics.record(req.routeOptions.url, reply.elapsedTime);
+  });
   app.register(helmet, { contentSecurityPolicy: { directives: { upgradeInsecureRequests: null } } });
   app.register(rateLimit, { max: 90, timeWindow: '1 minute' });
   app.register(formbody);
@@ -826,13 +850,13 @@ export function createWeb({ db, settings, tools }) {
       pools.filter(pool => pool.early && pool.fresh).length + ' matched · Discovery ' + raw(status) + '</p>';
     const actions = matching ? '<a href="/web/early?match=0">Discovery</a>' : '<a href="/web/early">Early Watch</a>';
     return page(reply, req, 'Early Watch', summary + panel('Pool activity', actions,
-      table(['Pool', 'Coverage', 'Smart whales', 'TVL', 'Volume 5m', 'Volume 1h', 'Momentum', 'Pool / token age',
+      table(['Pool', 'Coverage', 'Active whales', 'Opened 1h', 'Exited 1h', 'TVL', 'Volume 5m', 'Volume 1h', 'Momentum', 'Pool / token age',
         'Fee/TVL 1h', 'Unique traders', 'Organic', 'Security', 'Updated'], rows.map(pool => [
         poolLink(pool.address, pool.name) + ' ' + badge(pool.protocol === 'dlmm_pro' ? 'DLMM Pro' : 'DLMM', 'outline'),
         badge(pool.coverage === 'on_chain_only' ? 'Pool data pending' : !pool.fresh ? 'Stale' :
           pool.early ? 'Verified activity' : status === 'partial' ? 'Partial' :
           pool.poolAgeHours == null || pool.tokenAgeHours == null ? 'Unknown age' : 'Sampled', pool.early && pool.fresh ? 'verified' : 'outline'),
-        num(pool.smartWhales, 0),
+        num(pool.activeWhales, 0), num(pool.recentOpenings, 0), num(pool.exitedWhales, 0),
         usd(pool.tvl), usd(pool.volume5), usd(pool.volume1), pct(pool.volumeChange),
         [pool.poolAgeHours, pool.tokenAgeHours].map(hours => hours == null ? '–' : num(hours, 1) + 'h').join(' / '),
         pct(pool.feeTvlPct), num(pool.uniqueTraders), num(pool.organicScore),
@@ -890,12 +914,15 @@ export function createWeb({ db, settings, tools }) {
     if (!req.publicMode) return reply.code(404).send();
     return publicHealth(db);
   });
+  if (diagnostics) app.get('/web/diagnostics', () => diagnostics.snapshot());
   app.get('/web/leaderboard', (req, reply) => page(reply, req, 'Smart Wallets', smartLeaderboard(db, req)));
   app.get('/web/positions/:id/bins', { config: { rateLimit: { max: 20, timeWindow: '1 minute' } } }, async (req, reply) => {
     const id = req.params.id;
     if (!tools || !isAddress(id)) return reply.code(404).send();
     const position = db.prepare("SELECT * FROM positions WHERE position_pubkey=? AND status='open'").get(id);
-    if (!position || (req.publicMode && !db.prepare(`SELECT 1 WHERE
+    if (position && req.publicMode && getMeta(db, 'public_screening_enabled') === '1' &&
+        db.prepare('SELECT is_blacklisted FROM wallets WHERE address=?').pluck().get(position.wallet)) return reply.code(404).send();
+    if (!position || (req.publicMode && getMeta(db, 'public_screening_enabled') !== '1' && !db.prepare(`SELECT 1 WHERE
       (EXISTS (SELECT 1 FROM current_position_observations WHERE position_pubkey=?)
         AND EXISTS (SELECT 1 FROM whale_deposits WHERE wallet=? AND pool=?)) OR
         EXISTS (SELECT 1 FROM public_activity_events e JOIN wallets w ON w.address=? AND w.is_blacklisted=0
