@@ -8,8 +8,9 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { scannerApi } from './api.mjs';
 import { backtest } from './backtest.mjs';
-import { aggregate15m, distancePct, extendSeries, normalizeCandles, signal, transition } from './indicator.mjs';
-import { normalizePool, provider, products } from './providers.mjs';
+import { aggregate15m, candleWindows, distancePct, extendSeries, normalizeCandles, reconcileSeries, signal, transition } from './indicator.mjs';
+import { normalizePool, provider, products, sourceStatus } from './providers.mjs';
+import { catalog, walletPools } from './universe.mjs';
 import { encode, openStore, parse, seconds, settings, writeFrame } from './store.mjs';
 
 const sol = 'So11111111111111111111111111111111111111112';
@@ -46,8 +47,54 @@ test('signed distance, quote inversion and complete 15m buckets', () => {
   assert.deepEqual(aggregate15m(bars), [{ time: 0, open: 1 / 4, close: 1 / 6, high: 1 / 3, low: 1 / 7, volume: 30 }]);
 });
 
+test('late real candle repairs a gap without resetting the history checkpoint', () => {
+  const candles = [10, 10, 10, 18, 19, 5, 40].map(bar);
+  candles[3].volume = 0;
+  const gapped = extendSeries([], candles.filter(point => point.time !== 900), 300, 3, 3, 1800);
+  assert.equal(gapped[3].count, 1);
+  const corrected = reconcileSeries(gapped, candles, 300, 3, 3, 1800);
+  assert.deepEqual(corrected, extendSeries([], candles, 300, 3, 3, 1800));
+  assert.equal(corrected[3].volume, 0);
+  assert.equal(reconcileSeries(corrected, candles, 300, 3, 3, 1800), corrected);
+});
+
+test('upstream ranges preserve six lookback bars without duplicating retained windows', () => {
+  const windows = [...candleWindows(12000, 27000, 300)];
+  assert.deepEqual(windows, [
+    { keepFrom: 12000, start: 10200, end: 24599 },
+    { keepFrom: 24600, start: 22800, end: 27000 },
+  ]);
+});
+
+test('discovery and wallet lanes paginate separately and preserve known-empty versus timeout', async () => {
+  const pool = address => ({ address, token_x: { address: sol }, token_y: { address: usdc } });
+  const seen = [];
+  const lanes = await catalog(async (_, __, query) => {
+    seen.push(query);
+    if (query.category) return query.after_key ? { data: [], has_more: false }
+      : { data: [{ ...pool(dlmm), pool_address: dlmm }], after_key: 'later', has_more: true };
+    if (query.sort_by === 'pool_created_at:desc') return { data: [pool(pro)], pages: 1 };
+    return { data: [pool(query.page === 1 ? dlmm : pro)], pages: 2 };
+  }, 'dlmm', { ...config, discoveryPages: 2 }, () => 1, () => {});
+  assert.equal(lanes.get('high-volume').size, 2);
+  assert.equal(lanes.get('early').get(pro).product, 'dlmm');
+  assert.equal(lanes.get('low-cap').size, 1);
+  assert.ok(seen.some(query => query.after_key === 'later'));
+  const statuses = {};
+  const membership = await walletPools(async (base, path, query) => {
+    if (path === '/portfolio/open') return query.page === 1
+      ? { pools: [{ poolAddress: dlmm }], hasNext: true } : { pools: [], hasNext: false };
+    if (base === products.dlmm) throw new DOMException('test', 'TimeoutError');
+    return { data: [], pages: 0 };
+  }, sol, (lane, status) => { statuses[lane] = status; });
+  assert.deepEqual(membership['dlmm:positions'], [{ address: dlmm, kind: 'positions', product: 'dlmm' }]);
+  assert.equal(statuses['dlmm:orders'], 'timeout');
+  assert.equal(statuses['dlmm-pro:orders'], 'empty');
+  assert.equal(sourceStatus({ status: 403 }), 'auth_error');
+});
+
 test('stale, under-warmed, bearish and broken support cannot qualify', () => {
-  const point = { time: 0, count: 100, direction: 'bullish', lower: 100 };
+  const point = { time: 0, count: 100, direction: 'bullish', lower: 100, value: 100 };
   const price = { time: 3600, value: 102 };
   assert.equal(signal(point, price, '1h', config, 3600).validSupport, true);
   assert.equal(signal(point, price, '1h', config, 4300).priceFresh, false);
@@ -153,6 +200,20 @@ test('atomic state/event survives reopening SQLite, API auth and cursor paging w
   const series = await (await request('/pools/' + dlmm + '/supertrend')).json();
   assert.equal(series.data[0].support, 100);
   assert.equal(series.data[0].resistance, null);
+  const chart = await (await request('/pools/' + dlmm + '/candles')).json();
+  assert.equal(chart.data[0].supertrend.value, series.data[0].support);
+  assert.equal(chart.current, null);
+  assert.equal(chart.source.volumeUnit, 'USD');
+  assert.equal((await request('/results?mode=dlmm&quote=USDC&minVolume24hUsd=90000')).status, 200);
+  assert.equal((await request('/results?minHolders=12&maxHolders=3')).status, 400);
+  const headers = { authorization: 'Bearer ' + key, 'x-fintrack-user': 'account-a', 'content-type': 'application/json' };
+  assert.equal((await request('/profile', { method: 'PUT', headers, body: JSON.stringify({
+    wallet: sol, watchlist: [{ address: dlmm, product: 'dlmm' }], filters: { preset: 'watchlist', minTvlUsd: 20000 },
+  }) })).status, 200);
+  const own = await (await request('/results', { headers })).json();
+  assert.equal(own.data[0].pool.watchlisted, true);
+  assert.equal((await (await request('/profile', { headers: { ...headers, 'x-fintrack-user': 'account-b' } })).json()).profile, null);
+  assert.equal((await (await request('/results?preset=watchlist')).json()).total, 0);
 });
 
 test('live Meteora DLMM/Pro, Jupiter and authenticated scanner API', {
@@ -162,14 +223,15 @@ test('live Meteora DLMM/Pro, Jupiter and authenticated scanner API', {
   const request = await apiFor(t, local);
   const child = spawn(process.execPath, [fileURLToPath(new URL('./worker.mjs', import.meta.url))], {
     env: { ...process.env, SCANNER_DB: local.dbPath, SCANNER_POOL_COUNT_PER_PRODUCT: '1',
-      SCANNER_MIN_DISCOVERY_VOLUME_USD: '0', SCANNER_WATCH_POOLS: `dlmm:${dlmm},dlmm-pro:${pro}` },
+      SCANNER_MIN_DISCOVERY_VOLUME_USD: '0', SCANNER_HISTORY_BARS: '125',
+      SCANNER_WATCH_POOLS: `dlmm:${dlmm},dlmm-pro:${pro}` },
     stdio: 'inherit',
   });
   try {
     const deadline = Date.now() + 100000;
     for (;;) {
       const health = await (await request('/health')).json();
-      const results = await (await request('/results?mode=dlmm')).json();
+      const results = await (await request('/results?preset=watchlist')).json();
       if (health.healthy && results.data?.some(row => row.pool.address === dlmm && row.scanner.price) &&
           results.data?.some(row => row.pool.address === pro && row.scanner.price)) {
         const response = await (await request('/pools/' + dlmm)).json();
@@ -188,7 +250,8 @@ test('live Meteora DLMM/Pro, Jupiter and authenticated scanner API', {
           break;
         }
       }
-      assert.ok(Date.now() < deadline, JSON.stringify({ health, results }));
+      assert.ok(Date.now() < deadline, JSON.stringify({ health, watched: results.data?.map(({ pool, scanner }) =>
+        ({ address: pool.address, status: scanner.status, priceAt: scanner.priceAt })) }));
       await sleep(1500);
     }
   } finally {

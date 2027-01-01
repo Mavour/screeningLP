@@ -28,10 +28,14 @@ export function settings(env = process.env) {
     length, multiplier, nearPct, warmup: Math.max(100, length * 5),
     maxPriceAge: number('SCANNER_MAX_PRICE_AGE_SEC', 600, 300, 1800),
     pageSize: number('SCANNER_POOL_COUNT_PER_PRODUCT', 25, 1, 60),
+    discoveryPages: number('SCANNER_DISCOVERY_PAGES', 3, 2, 5),
+    segmentSize: number('SCANNER_SEGMENT_SIZE', 20, 5, 40),
+    historyBars: number('SCANNER_HISTORY_BARS', 300, Math.max(100, length * 5) + 25, 600),
+    profileLimit: number('SCANNER_PROFILE_LIMIT', 12, 1, 30),
     scanWorkers: number('SCANNER_CONCURRENCY', 3, 2, 6),
     minVolume: number('SCANNER_MIN_DISCOVERY_VOLUME_USD', 50000, 0, 1e12),
     watched, rpcWs: env.SCANNER_RPC_WS_URL, jupiterKey: env.SCANNER_JUPITER_API_KEY,
-    key: `v1/${length}/${multiplier}`,
+    key: `v2/${length}/${multiplier}`,
   };
 }
 

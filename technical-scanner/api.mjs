@@ -38,23 +38,50 @@ export function scannerApi(config, token) {
   function unavailable(res) {
     send(res, 503, { apiVersion: 'v1', error: 'scanner_store_unavailable' }, { 'retry-after': '2' });
   }
-  const server = createServer({ requestTimeout: 5000, headersTimeout: 4000 }, (req, res) => {
+  const server = createServer({ requestTimeout: 5000, headersTimeout: 4000 }, async (req, res) => {
     if (!timingSafeEqual(required, digest(req.headers.authorization ?? ''))) {
       return send(res, 401, { apiVersion: 'v1', error: 'unauthorized' }, { 'www-authenticate': 'Bearer' });
     }
-    if (req.method !== 'GET') return send(res, 405, { apiVersion: 'v1', error: 'method_not_allowed' }, { allow: 'GET' });
     if (req.url.length > 4096) return send(res, 414, { apiVersion: 'v1', error: 'uri_too_long' });
     let url;
     try { url = new URL(req.url, 'http://127.0.0.1'); }
     catch { return send(res, 400, { apiVersion: 'v1', error: 'invalid_url' }); }
     if (!url.pathname.startsWith(prefix + '/')) return send(res, 404, { apiVersion: 'v1', error: 'not_found' });
+    const path = url.pathname.slice(prefix.length);
+    const user = req.headers['x-fintrack-user'];
+    if (user !== undefined && !/^[a-zA-Z0-9_-]{1,128}$/.test(user)) {
+      return send(res, 400, { apiVersion: 'v1', error: 'invalid_user_context' });
+    }
+    const put = path === '/profile' && req.method === 'PUT';
+    if (req.method !== 'GET' && !put) return send(res, 405, { apiVersion: 'v1', error: 'method_not_allowed' },
+      { allow: path === '/profile' ? 'GET, PUT' : 'GET' });
+    let body;
+    if (put) {
+      if (!user) return send(res, 400, { apiVersion: 'v1', error: 'invalid_user_context' });
+      if (req.headers['content-type']?.split(';')[0] !== 'application/json') {
+        return send(res, 415, { apiVersion: 'v1', error: 'invalid_content_type' });
+      }
+      const chunks = [];
+      let size = 0;
+      try {
+        for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+          size += chunk.length;
+          if (size > 8192) return send(res, 413, { apiVersion: 'v1', error: 'profile_too_large' }, { connection: 'close' });
+          chunks.push(chunk);
+        }
+        body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      } catch {
+        if (!res.destroyed) send(res, 400, { apiVersion: 'v1', error: 'invalid_json' });
+        return;
+      }
+    }
     if (pending.size >= 32) return unavailable(res);
     if (!reader) startReader();
     const id = ++sequence;
     const timer = setTimeout(() => unavailable(res), 1800);
     pending.set(id, { res });
     res.on('close', () => { clearTimeout(timer); pending.delete(id); });
-    reader.postMessage({ id, path: url.pathname.slice(prefix.length), search: url.search });
+    reader.postMessage({ id, path, search: url.search, user, body });
   });
   server.on('close', () => {
     const thread = reader;
