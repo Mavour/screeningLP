@@ -144,7 +144,8 @@ export function centerRefresh(db, get, config) {
 
   async function refreshActivity(rows) {
     for (const w of ['5m', '1h', '24h']) {
-      for (const batch of chunk(due([...rows.keys()], 'activity_' + w, 120, 300), 100)) {
+      // Discovery limits filter_by to 2048 characters, including the exact addresses.
+      for (const batch of chunk(due([...rows.keys()], 'activity_' + w, 120, 300), 30)) {
         try {
           const result = await get(discovery, '/pools', { category: 'all', timeframe: w, page_size: batch.length,
             filter_by: `pool_address=[${batch.join(',')}]` });

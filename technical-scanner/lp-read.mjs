@@ -322,10 +322,10 @@ function createReader(db, config, { cache, poolRow, trend, poolActivity, storedC
       const coverage = Object.fromEntries(db.prepare("SELECT id,payload FROM cache WHERE kind='center_health'").all()
         .map(row => [row.id, parse(row.payload)]));
       const engine = cache('health', 'worker');
-      const { status, observedAt } = getRadar(now);
+      const { status, observedAt, heartbeatAt, reason } = getRadar(now);
       return { healthy: fresh(engine?.heartbeatAt, now, 15), catalogPools: getCatalog(now).size,
         atrLength: config.length, atrMultiplier: config.multiplier,
-        coverage, whaleRadar: { status, observedAt } };
+        coverage, whaleRadar: { status, observedAt, heartbeatAt, reason } };
     }
     const state = stored(mode, user);
     if (method !== 'GET') return mutate(mode, user, resource, id, body, method, now);

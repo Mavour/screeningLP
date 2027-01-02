@@ -6,7 +6,7 @@ import { once } from 'node:events';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { scannerApi } from './api.mjs';
-import { catalogPools, dexMetrics } from './lp-catalog.mjs';
+import { catalogPools, centerRefresh, dexMetrics } from './lp-catalog.mjs';
 import { feesFor, screenConfig, screenReasons, within } from './lp-center.mjs';
 import { radarSnapshot, whalesAt } from './lp-whales.mjs';
 import { dexPaprika, normalizePool, products, provider, quoteSymbols } from './providers.mjs';
@@ -152,6 +152,7 @@ test('Radar uses exact pool, active positions only, wallet union, stale and empt
     assert.equal(whalesAt(snapshot, addr(333), now).status, 'stale');
     assert.equal(whalesAt(snapshot, addr(555), now).status, 'empty');
     assert.equal(radarSnapshot(join(dir, 'missing.sqlite'), now).status, 'unknown');
+    assert.equal(radarSnapshot(join(dir, 'missing.sqlite'), now).reason, 'database_unavailable');
   } finally {
     db.close();
     rmSync(dir, { recursive: true, force: true });
@@ -204,4 +205,33 @@ test('catalog paginates per lane and keeps last known addresses across upstream 
   assert.equal(report.get('high-volume').capped, true);
   assert.equal(report.get('early').status, 'http_error');
   assert.equal(catalogPools(lane => saved.get(lane)).get(stale.address).observedAt, now - 1000);
+});
+
+test('catalog enrichment respects the Meteora discovery filter length across all activity windows', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ft-lp-activity-'));
+  const config = settings({ SCANNER_DB: join(dir, 'scanner.sqlite') });
+  const db = openStore(config.dbPath);
+  const now = seconds();
+  const pools = Array.from({ length: 61 }, (_, i) => fixtures(111 + i, now, 250000, 100));
+  db.prepare('INSERT INTO cache VALUES (?,?,?,?)').run('center_catalog', 'dlmm-pro:early', encode({ pools }), now);
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    const [addresses] = JSON.parse(options.body).params;
+    return Response.json({ result: { value: addresses.map(() => null) } });
+  });
+  const visited = new Set();
+  try {
+    await centerRefresh(db, async (_base, _path, query) => {
+      if (!query.filter_by) return [];
+      assert.ok(query.filter_by.length <= 2048);
+      const addresses = query.filter_by.slice('pool_address=['.length, -1).split(',');
+      for (const address of addresses) visited.add(query.timeframe + ':' + address);
+      return { data: addresses.map(pool_address => ({ pool_address, volume: 100, swap_count: 2 })) };
+    }, config).enrich();
+    assert.equal(visited.size, 183);
+    const saved = db.prepare("SELECT count(*) AS n FROM cache WHERE kind LIKE 'activity_%'").get();
+    assert.equal(saved.n, 183);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -14,7 +14,9 @@ export function radarSnapshot(path, now) {
       LEFT JOIN whale_deposits observed ON observed.pool=p.pool AND observed.wallet=p.wallet
       WHERE p.status='open' AND w.is_blacklisted=0 AND (w.is_favorite=1 OR observed.wallet IS NOT NULL)`).all();
     const last = db.prepare("SELECT value FROM metadata WHERE key='public_snapshot_at'").get();
+    const heartbeat = db.prepare("SELECT value FROM metadata WHERE key='public_worker_heartbeat'").get();
     const observedAt = last && +last.value > 0 ? Math.floor(+last.value / 1000) : null;
+    const heartbeatAt = heartbeat && +heartbeat.value > 0 ? Math.floor(+heartbeat.value / 1000) : null;
     for (const row of rows) {
       if (!addressPattern.test(row.pool) || !addressPattern.test(row.wallet) ||
           !addressPattern.test(row.position_pubkey)) continue;
@@ -25,9 +27,10 @@ export function radarSnapshot(path, now) {
         inRange: row.in_range === null ? null : row.in_range === 1 });
       pools.set(row.pool, positions);
     }
-    return { pools, observedAt, status: observedAt === null ? 'unknown' : now - observedAt > freshFor ? 'stale' : 'ok' };
+    if (observedAt !== null) return { pools, observedAt, heartbeatAt, status: now - observedAt > freshFor ? 'stale' : 'ok' };
+    return { pools, observedAt, heartbeatAt, status: 'unknown', reason: 'snapshot_unavailable' };
   } catch {
-    return { pools, observedAt: null, status: 'unknown' };
+    return { pools, observedAt: null, heartbeatAt: null, status: 'unknown', reason: 'database_unavailable' };
   } finally {
     db?.close();
   }

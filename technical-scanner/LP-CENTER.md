@@ -8,7 +8,7 @@ Replace `{mode}` with `dlmm` or `limit-order`.
 
 | Method and path | Parameters and response |
 |---|---|
-| GET `/lp-center/health` | Worker heartbeat, independent lane counts and coverage, ATR settings, Radar freshness. Lane coverage can be capped or degraded while heartbeat stays healthy. |
+| GET `/lp-center/health` | Worker heartbeat, independent lane counts and coverage, ATR settings, Radar snapshot and worker heartbeat. Radar reasons distinguish an unreadable database from an unavailable position snapshot. Lane coverage can be capped or degraded while heartbeat stays healthy. |
 | GET `/lp-center/capabilities` | Allowed ranges, flags, sorts, quote/product/timeframe/period choices, event types, built-in IDs and unsupported/conditional metrics. |
 | GET `/lp-center/{mode}/results` | `limit` 1–100, default 25, `offset` 0–10000, default 0, optional exact `mint` and `preset` ID. LO also accepts `event` to select pools with that ST event within one configured timeframe. Returns `data,total,nextOffset,offset,limit,considered,scope,mode,config`. Offset pages reflect the latest cached catalog per request. |
 | GET / PUT / DELETE `/lp-center/{mode}/config` | Get, replace or reset the current config. PUT takes the config object as JSON. DELETE restores defaults, keeping presets. Returns `mode,config,saved`. |
