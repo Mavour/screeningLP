@@ -96,6 +96,15 @@ export function reconcileSeries(history, incoming, interval, length, multiplier,
   return [...prefix, ...extendSeries(prefix, tail, interval, length, multiplier, cutoff)];
 }
 
+export function chartSupertrend(bar, interval, warmup) {
+  const warmedUp = bar.count >= warmup && bar.value > 0;
+  const direction = warmedUp ? bar.direction : null;
+  return { time: bar.time, confirmedAt: bar.time + interval, atr: warmedUp ? bar.atr : null,
+    value: warmedUp ? bar.value : null, direction, support: direction === 'bullish' ? bar.value : null,
+    resistance: direction === 'bearish' ? bar.value : null, lastFlipAt: warmedUp ? bar.lastFlipAt : null,
+    warmedUp, segment: bar.time - (bar.count - 1) * interval };
+}
+
 export const distancePct = (support, price) => (support / price - 1) * 100;
 
 export function signal(point, price, timeframe, config, now) {

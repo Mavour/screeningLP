@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { trendingWindows } from './lp-center.mjs';
 import { catalog } from './universe.mjs';
 import { addressPattern, dexPaprika, discovery, jupiter, normalizePool, products, quoteSymbols, sourceStatus } from './providers.mjs';
 import { encode, parse, seconds } from './store.mjs';
@@ -43,9 +44,9 @@ export function dexMetrics(payload, pool, program, now) {
     candles: { status: 'incompatible_quote', unit: 'USD', requiredUnit: 'quote_per_base' } };
 }
 
-export function catalogPools(getLane) {
+export function catalogPools(getLane, lanes = laneNames) {
   const rows = new Map();
-  for (const product of Object.keys(products)) for (const lane of laneNames) {
+  for (const product of Object.keys(products)) for (const lane of lanes) {
     for (const pool of getLane(product + ':' + lane)?.pools ?? []) {
       const old = rows.get(pool.address);
       if (old && old.product !== pool.product) continue;
@@ -54,7 +55,7 @@ export function catalogPools(getLane) {
       rows.set(pool.address, { ...primary,
         fdvUsd: primary.fdvUsd ?? pool.fdvUsd ?? old?.fdvUsd ?? null,
         tokenCreatedAt: primary.tokenCreatedAt ?? pool.tokenCreatedAt ?? old?.tokenCreatedAt ?? null,
-        categories: [...new Set([...(old?.categories ?? []), lane])],
+        categories: [...new Set([...(old?.categories ?? []), lane.startsWith('trending:') ? 'trending' : lane])],
       });
     }
   }
@@ -83,11 +84,54 @@ export function centerRefresh(db, get, config) {
     }));
   }
 
+  async function refreshTrending() {
+    for (const window of trendingWindows) for (const product of Object.keys(products)) {
+      const type = product.replace('-', '_');
+      const key = product + ':trending:' + window;
+      const rows = new Map();
+      let cursor;
+      let capped = false;
+      try {
+        for (let page = 0; page < 2; page++) {
+          const result = await get(discovery, '/pools', { category: 'all', timeframe: window, sort_by: 'volume:desc',
+            page_size: 60, filter_by: 'pool_type=' + type, ...(cursor ? { after_key: cursor } : {}) });
+          if (!Array.isArray(result.data)) throw new Error('invalid_pool_list');
+          const observedAt = seconds();
+          for (const raw of result.data) {
+            if (raw.pool_type !== type) continue;
+            const pool = normalizePool({ ...raw, address: raw.pool_address, created_at: raw.pool_created_at,
+              current_price: raw.pool_price, pool_config: { ...raw.dlmm_params, ...raw.dlmm_pro_params, base_fee_pct: raw.fee_pct },
+              volume: { [window]: raw.volume }, lookup_only: true,
+            }, product, observedAt);
+            if (pool && !rows.has(pool.address)) rows.set(pool.address, { ...pool, rankingActivity: {
+              window, observedAt, volumeUsd: numeric(raw.volume), swapCount: numeric(raw.swap_count),
+              uniqueTraders: numeric(raw.unique_traders),
+            } });
+          }
+          capped = result.has_more === true;
+          if (!capped) break;
+          if (typeof result.after_key !== 'string' || !result.after_key || result.after_key === cursor) {
+            throw new Error('invalid_discovery_cursor');
+          }
+          cursor = result.after_key;
+        }
+        stamp('center_catalog', key, { observedAt: seconds(), capped, pools: [...rows.values()] });
+        report(key, rows.size ? 'ok' : 'empty', { count: rows.size, capped });
+      } catch (error) {
+        report(key, sourceStatus(error));
+      }
+    }
+  }
+
   function lookupPools() {
     const rows = new Map();
     for (const { metadata } of db.prepare('SELECT metadata FROM pools WHERE active=1').all()) {
       const pool = parse(metadata);
       rows.set(pool.address, pool);
+    }
+    for (const [address, pool] of catalogPools(lane => cached('center_catalog', lane),
+      trendingWindows.map(window => 'trending:' + window))) {
+      if (!rows.has(address)) rows.set(address, pool);
     }
     for (const [address, pool] of catalogPools(lane => cached('center_catalog', lane))) {
       if (!rows.has(address)) rows.set(address, pool);
@@ -124,7 +168,7 @@ export function centerRefresh(db, get, config) {
   async function refreshTokens(rows) {
     const mints = [...new Set([...rows.values()].map(pool => pool.baseMint))];
     const solDue = due([quoteSymbols.SOL], 'center_sol', 180, 1);
-    const catalogDue = due(mints, 'token', 600, 200);
+    const catalogDue = due(mints, 'token', 240, 200);
     for (const batch of chunk([...new Set([...solDue, ...catalogDue])], 100)) {
       try {
         const tokens = await get(jupiter, '/search', { query: batch.join(',') });
@@ -132,7 +176,8 @@ export function centerRefresh(db, get, config) {
         const byMint = new Map(tokens.map(token => [token.id, token]));
         for (const mint of batch) {
           const token = byMint.get(mint) ?? { status: 'empty' };
-          stamp(mint === quoteSymbols.SOL ? 'center_sol' : 'token', mint, token);
+          stamp('token', mint, token);
+          if (mint === quoteSymbols.SOL) stamp('center_sol', mint, token);
         }
         report('jupiter', tokens.length ? 'ok' : 'empty');
       } catch (error) {
@@ -242,7 +287,7 @@ export function centerRefresh(db, get, config) {
     }
   }
 
-  return { refreshCatalog, async enrich() {
+  return { refreshCatalog, refreshTrending, async enrich() {
     const rows = lookupPools();
     await Promise.all([refreshPrograms(rows).then(() => refreshDex(rows)), refreshTokens(rows), refreshActivity(rows)]);
   } };

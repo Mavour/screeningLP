@@ -1,9 +1,10 @@
+import { setTimeout as sleep } from 'node:timers/promises';
 import { catalogPools } from './lp-catalog.mjs';
 import { radarSnapshot, whalesAt } from './lp-whales.mjs';
 import { builtins, eventTypes, feePeriods, feesFor, flags, invalid, isPoolAddress, pageScreen,
-  presetId, ranges, screenConfig, screenReasons, sorts, unavailable } from './lp-center.mjs';
+  presetId, ranges, screenConfig, screenReasons, sorts, trendingWindows, unavailable } from './lp-center.mjs';
 import { activities, poolDetails, products, quoteSymbols, windows } from './providers.mjs';
-import { aggregate15m, frames, normalizeCandles } from './indicator.mjs';
+import { aggregate15m, candleWindows, chartSupertrend, extendSeries, frames, normalizeCandles } from './indicator.mjs';
 import { encode, openStore, parse } from './store.mjs';
 
 const controllers = new WeakMap();
@@ -37,6 +38,7 @@ function createReader(db, config, { cache, poolRow, trend, poolActivity, storedC
   let radarAt = 0;
   let catalog;
   let catalogAt = -1;
+  const trending = new Map();
   let chartBusy = false;
   let chartNext = 0;
   const chartPages = new Map();
@@ -52,9 +54,45 @@ function createReader(db, config, { cache, poolRow, trend, poolActivity, storedC
   function getCatalog(now) {
     if (catalogAt !== now) {
       catalog = catalogPools(key => cache('center_catalog', key));
+      trending.clear();
       catalogAt = now;
     }
     return catalog;
+  }
+
+  function getTrending(window, now) {
+    const base = getCatalog(now);
+    if (!trending.has(window)) {
+      const rows = catalogPools(key => cache('center_catalog', key), ['trending:' + window]);
+      for (const [address, ranked] of rows) {
+        const pool = base.get(address);
+        if (pool?.product === ranked.product) rows.set(address, { ...ranked, ...pool,
+          categories: [...new Set([...pool.categories, 'trending'])] });
+      }
+      trending.set(window, rows);
+    }
+    return trending.get(window);
+  }
+
+  function catalogMetadata(address, now) {
+    return getCatalog(now).get(address) ?? trendingWindows
+      .map(window => getTrending(window, now).get(address)).find(Boolean);
+  }
+
+  function trendingCoverage(window, product, now) {
+    const supported = trendingWindows.includes(window);
+    const productsToCheck = product === 'all' ? Object.keys(products) : [product];
+    const sources = Object.fromEntries(productsToCheck.map(key => {
+      const id = key + ':trending:' + window;
+      const last = supported ? cache('center_catalog', id) : null;
+      const upstream = supported ? cache('center_health', id) : null;
+      const current = fresh(last?.observedAt, now, window === '5m' ? 300 : 900);
+      return [key, { status: !supported ? 'unsupported' : !last ? upstream?.status ?? 'pending' :
+        !current ? 'stale' : last.pools.length ? 'ok' : 'empty',
+      upstreamStatus: upstream?.status ?? null, observedAt: last?.observedAt ?? null,
+      count: last?.pools.length ?? 0, capped: last?.capped ?? null }];
+    }));
+    return { window, supported, source: 'meteora_pool_discovery', sort: 'volume_desc', products: sources };
   }
 
   function stored(mode, user) {
@@ -150,18 +188,40 @@ function createReader(db, config, { cache, poolRow, trend, poolActivity, storedC
     });
     const activity = poolActivity(pool, now);
     const tokenActivity = activities(pool, null, token).token;
+    const tokenObservedAt = timestamp(rawToken?.updatedAt);
+    const rank = metadata.rankingActivity;
     for (const w of windows) {
+      const ttl = w === '5m' ? 300 : 900;
+      if (rank?.window === w && fresh(rank.observedAt, now, ttl) &&
+          (activity[w].status !== 'ok' || rank.observedAt >= activity[w].observedAt)) {
+        activity[w] = { ...activity[w], ...rank, source: 'meteora_pool_discovery', status: 'ok' };
+      }
       const measured = activity[w];
       const backup = dexFresh ? dex.activity[w] : null;
       const native = measured.status === 'ok';
-      metrics['volumeUsd_' + w] = (native ? measured.volumeUsd : null) ?? backup?.volumeUsd ?? null;
-      metrics['swapCount_' + w] = (native ? measured.swapCount : null) ?? backup?.swapCount ?? null;
+      metrics['poolVolumeUsd_' + w] = metrics['volumeUsd_' + w] =
+        (native ? measured.volumeUsd : null) ?? backup?.volumeUsd ?? null;
+      metrics['poolSwapCount_' + w] = metrics['swapCount_' + w] =
+        (native ? measured.swapCount : null) ?? backup?.swapCount ?? null;
       metrics['uniqueTraders_' + w] = native ? measured.uniqueTraders : null;
       metrics['buyCount_' + w] = backup?.buyCount ?? null;
       metrics['sellCount_' + w] = backup?.sellCount ?? null;
       metrics['organicVolumeUsd_' + w] = tokenActivity[w].organicVolumeUsd;
+      const currentTokenStats = token && fresh(tokenObservedAt, now, ttl) && fresh(tokenRow.updated_at, now, ttl);
+      const stats = currentTokenStats ? tokenActivity[w] : null;
+      const tokenWindow = {
+        tokenVolumeUsd: stats?.volumeUsd ?? null,
+        tokenSwapCount: stats?.swapCount ?? null,
+        tokenPriceChangePct: stats?.priceChangePct ?? null,
+      };
+      for (const [field, value] of Object.entries(tokenWindow)) metrics[field + '_' + w] = value;
+      tokenActivity[w] = { ...tokenWindow,
+        source: 'jupiter_tokens_v2',
+        observedAt: rawToken?.id === pool.baseMint && Number.isFinite(tokenObservedAt) ? tokenObservedAt : null,
+        status: Object.values(tokenWindow).some(Number.isFinite) ? 'ok' :
+          rawToken?.id === pool.baseMint && !currentTokenStats && Number.isFinite(tokenObservedAt) ? 'stale' : 'unavailable' };
     }
-    return { pool, metrics, fees, activity,
+    return { pool, metrics, fees, activity, tokenActivity,
       token: { mint: pool.baseMint, avatar: urlPresent(token?.icon) ? token.icon : null,
         socials: Object.fromEntries(['twitter', 'website', 'telegram'].filter(key => urlPresent(token?.[key]))
           .map(key => [key, token[key]])), observedAt: token ? timestamp(token.updatedAt) : null },
@@ -171,51 +231,71 @@ function createReader(db, config, { cache, poolRow, trend, poolActivity, storedC
         status: config.dexEnabled ? 'unavailable' : 'disabled' } } };
   }
 
-  function search(mode, query, now, screen, radar, profile, portfolio, whaleOnly) {
+  function search(mode, query, now, screen, radar, profile, portfolio, resource) {
     const offset = pageNum(query, 'offset', 0, 10000);
     const limit = pageNum(query, 'limit', 25, 100, 1);
     const mint = query.get('mint');
     if (mint !== null && !isPoolAddress(mint)) throw invalid('mint');
     const event = query.get('event');
     if (event !== null && (mode !== 'limit-order' || !eventTypes.includes(event))) throw invalid('event');
-    const watched = new Set([...(config.watched ?? []).map(item => item.address),
-      ...(profile?.watchlist ?? []).map(item => item.address)]);
+    const whaleOnly = resource === 'whales';
+    const watchOnly = resource === 'watchlist';
+    const applyFilters = query.get('applyFilters') ?? 'false';
+    if (watchOnly && !['true', 'false'].includes(applyFilters)) throw invalid('applyFilters');
+    const watched = new Map([...(config.watched ?? []), ...(profile?.watchlist ?? [])].map(item => [item.address, item.product]));
+    const monitored = new Map([...(portfolio?.memberships ?? []).map(item => [item.address, item.product]), ...watched]);
     const positions = new Set(portfolio?.memberships?.filter(item => item.kind === 'positions').map(item => item.address));
-    const universe = mode === 'dlmm' ? getCatalog(now) : new Map(db.prepare('SELECT address,metadata FROM pools WHERE active=1')
+    const window = screen.lane === 'trending' ? screen.activityWindow : null;
+    const universe = mode === 'dlmm' ? (window ? getTrending(window, now) : getCatalog(now))
+      : new Map(db.prepare('SELECT address,metadata FROM pools WHERE active=1')
       .all().map(row => [row.address, parse(row.metadata)]));
-    const addresses = whaleOnly ? [...radar.pools.keys()] : [...universe.keys()];
+    const addresses = [...(whaleOnly ? radar.pools : watchOnly ? monitored : universe).keys()];
     const records = [];
     for (const address of addresses) {
       const whales = whalesAt(radar, address, now);
       if (whaleOnly && !whales.total) continue;
-      const metadata = universe.get(address) ?? getCatalog(now).get(address) ?? parse(poolRow(address)?.metadata);
+      const row = mode === 'limit-order' || watchOnly ? poolRow(address) : null;
+      const metadata = universe.get(address) ?? parse(row?.metadata) ??
+        ((whaleOnly || watchOnly) ? catalogMetadata(address, now) ?? parse(poolRow(address)?.metadata) : null);
+      const outsideCatalog = !universe.has(address);
+      const membership = { watchlisted: watched.has(address), hasPosition: positions.has(address) };
+      if (!metadata && watchOnly) {
+        if (applyFilters === 'false') records.push({ pool: { address, product: monitored.get(address) ?? null },
+          metrics: {}, scanner: null, whales, ...membership, matches: false, outsideCatalog, reasons: [],
+          excludedBy: ['pool_metadata_unavailable', 'outside_catalog'] });
+        continue;
+      }
       if (!metadata && whaleOnly && !mint) {
         records.push({ pool: { address }, metrics: {}, whales, matches: false, excludedBy: ['outside_catalog'], reasons: [] });
         continue;
       }
-      if (!metadata || (mint !== null && metadata.baseMint !== mint)) continue;
+      if (!metadata || (!watchOnly && mint !== null && metadata.baseMint !== mint)) continue;
       const item = describe(metadata, now, screen.feePeriod);
-      const row = mode === 'limit-order' ? poolRow(address) : null;
-      const scanner = row ? trend(row, screen.timeframe, config, now, item.pool) : null;
-      const last = row ? latestEvent.get(address, screen.timeframe, now - frames[screen.timeframe], event, event) : null;
+      const scanner = row && mode === 'limit-order' ? trend(row, screen.timeframe, config, now, item.pool) : null;
+      const last = row && scanner ? latestEvent.get(address, screen.timeframe, now - frames[screen.timeframe], event, event) : null;
       const lastEvent = last ? { type: last.type, detectedAt: last.detected_at } : null;
       item.metrics.distancePct = scanner?.fresh && Number.isFinite(scanner.levelDistancePct)
         ? Math.abs(scanner.levelDistancePct) : null;
       item.metrics.whaleCount = whales.total;
       const excludedBy = screenReasons(item.pool, item.metrics, scanner, whales, screen, event && lastEvent);
       if (event && !lastEvent) excludedBy.push('event');
-      if (!universe.has(address)) excludedBy.unshift('outside_catalog');
-      if (whaleOnly) records.push({ ...item, scanner, lastEvent, whales, matches: !excludedBy.length, excludedBy, reasons: [] });
-      else if (!excludedBy.length) {
+      if (watchOnly && mint !== null && metadata.baseMint !== mint) excludedBy.push('mint');
+      const matches = !excludedBy.length;
+      if (outsideCatalog) excludedBy.unshift('outside_catalog');
+      if (whaleOnly || (watchOnly && (applyFilters === 'false' || matches))) {
+        records.push({ ...item, scanner, lastEvent, whales, ...membership,
+          matches: matches && (watchOnly || !outsideCatalog), outsideCatalog, excludedBy, reasons: [] });
+      } else if (!excludedBy.length) {
         const { positions: _rows, ...summary } = whales;
         records.push({ ...item, scanner, lastEvent, whales: summary, reasons: [],
-          watchlisted: watched.has(address), hasPosition: positions.has(address) });
+          ...membership });
       }
     }
-    const result = pageScreen(records, whaleOnly ? { ...screen, dedup: 'pool' } : screen, offset, limit);
+    const result = pageScreen(records, whaleOnly || watchOnly || window ? { ...screen, dedup: 'pool' } : screen, offset, limit);
     return { ...result, data: result.data.map(({ reasons, ...item }) => item), mode, config: screen,
-      scope: whaleOnly ? 'whale_radar_active_positions' : mode === 'dlmm' ? 'bounded_meteora_catalog' : 'technical_scanner',
-      considered: addresses.length };
+      scope: whaleOnly ? 'whale_radar_active_positions' : watchOnly ? 'monitored_pools' :
+        window ? 'meteora_window_volume' : mode === 'dlmm' ? 'bounded_meteora_catalog' : 'technical_scanner',
+      considered: addresses.length, ...(window ? { trending: trendingCoverage(window, screen.product, now) } : {}) };
   }
 
   function alerts(query, now, user, profile, portfolio, screen, radar) {
@@ -256,42 +336,57 @@ function createReader(db, config, { cache, poolRow, trend, poolActivity, storedC
     return { scope, data, nextAfter: cursor, hasMore: (batch.at(-1)?.id ?? cursor) > cursor };
   }
 
-  async function chart(metadata, query, now) {
+  async function chart(metadata, query, now, withSupertrend) {
     const timeframe = query.get('timeframe') ?? '1h';
     if (!Object.hasOwn(frames, timeframe)) throw invalid('timeframe');
     const before = pageNum(query, 'before', now + 1, now + 1, 1);
     const limit = pageNum(query, 'limit', 100, 200, 1);
     const duration = frames[timeframe];
     const native = timeframe === '15m' ? '5m' : timeframe;
-    const end = Math.floor((before - 1) / duration) * duration;
-    const key = [metadata.address, timeframe, end, limit].join(':');
+    const end = Math.min(Math.ceil(before / duration) * duration, Math.floor((now - 10) / duration) * duration);
+    const key = [metadata.address, timeframe, end, limit, withSupertrend].join(':');
     const base = { address: metadata.address, baseMint: metadata.baseMint, quoteMint: metadata.quoteMint,
       timeframe, priceUnit: 'quote_per_base', source: 'meteora_product_ohlcv', scanner: null };
     const saved = chartPages.get(key);
     if (saved && now - saved.asOf <= 60) return saved;
     if (chartBusy || Date.now() < chartNext) return { ...base, status: 'retry', data: [], nextBefore: null };
     chartBusy = true;
+    const abort = new AbortController();
     try {
-      const url = new URL(products[metadata.product] + '/pools/' + metadata.address + '/ohlcv');
-      const start = Math.max(0, end - duration * (limit + 2));
-      for (const [name, value] of Object.entries({ timeframe: native, start_time: start, end_time: end })) url.searchParams.set(name, value);
-      const res = await fetch(url, { signal: AbortSignal.timeout(1100), redirect: 'error' });
-      if (!res.ok) {
-        if ([429, 503].includes(res.status)) {
-          const retry = res.headers.get('retry-after');
-          const retryAt = /^\d+$/.test(retry ?? '') ? Date.now() + Number(retry) * 1000 : Date.parse(retry);
-          chartNext = Math.max(Date.now() + 10000, retryAt || 0);
+      const initial = Math.max(0, end - duration * (limit + 1 + (withSupertrend ? config.warmup : 0)));
+      const start = Math.max(initial, Math.floor((metadata.createdAt ?? 0) / duration) * duration);
+      const requests = [...candleWindows(start, end - 1, frames[native])];
+      const rows = (await Promise.all(requests.map(async (segment, i) => {
+        if (i) await sleep(i * 100, undefined, { signal: abort.signal });
+        const url = new URL(products[metadata.product] + '/pools/' + metadata.address + '/ohlcv');
+        for (const [name, value] of Object.entries({ timeframe: native, start_time: segment.start, end_time: segment.end })) {
+          url.searchParams.set(name, value);
         }
-        throw new Error('ohlcv_unavailable');
-      }
-      const result = await res.json();
-      if (!Array.isArray(result.data) || result.timeframe !== native) throw new Error('invalid_ohlcv');
-      const closed = normalizeCandles(result.data, frames[native], metadata.inverted)
-        .filter(bar => bar.time + frames[native] <= Math.min(now - 10, end) && bar.time >= start);
+        const res = await fetch(url, { signal: AbortSignal.any([abort.signal, AbortSignal.timeout(1800)]), redirect: 'error' });
+        if (!res.ok) {
+          if ([429, 503].includes(res.status)) {
+            const retry = res.headers.get('retry-after');
+            const retryAt = /^\d+$/.test(retry ?? '') ? Date.now() + Number(retry) * 1000 : Date.parse(retry);
+            chartNext = Math.max(Date.now() + 10000, retryAt || 0);
+          }
+          throw new Error('ohlcv_unavailable');
+        }
+        const result = await res.json();
+        if (!Array.isArray(result.data) || result.timeframe !== native) throw new Error('invalid_ohlcv');
+        return result.data.filter(bar => bar.timestamp >= segment.keepFrom && bar.timestamp <= segment.end);
+      }))).flat();
+      const closed = normalizeCandles(rows, frames[native], metadata.inverted)
+        .filter(bar => bar.time + frames[native] <= end);
       const bars = timeframe === '15m' ? aggregate15m(closed) : closed;
-      const data = bars.slice(-limit).map(({ time, open, high, low, close, volume }) =>
-        ({ time, open, high, low, close, volumeUsd: volume }));
+      const series = withSupertrend ? extendSeries([], bars, duration, config.length, config.multiplier, end) : bars;
+      const data = series.slice(-limit).map(bar => ({
+        time: bar.time, open: bar.open, high: bar.high, low: bar.low, close: bar.close, volumeUsd: bar.volume,
+        ...(withSupertrend ? { supertrend: chartSupertrend(bar, duration, config.warmup) } : {}),
+      }));
       const page = { ...base, status: data.length ? 'ok' : 'empty', data,
+        ...(withSupertrend ? { supertrend: { source: 'on_demand_closed_candles',
+          status: data.at(-1)?.supertrend.warmedUp ? 'ok' : 'insufficient_data',
+          atrLength: config.length, multiplier: config.multiplier, warmupCandles: config.warmup } } : {}),
         nextBefore: bars.length > limit ? data[0].time : null, asOf: now };
       chartPages.set(key, page);
       if (chartPages.size > 64) chartPages.delete(chartPages.keys().next().value);
@@ -299,13 +394,14 @@ function createReader(db, config, { cache, poolRow, trend, poolActivity, storedC
     } catch {
       return saved ? { ...saved, status: 'stale' } : { ...base, status: 'unavailable', data: [], nextBefore: null };
     } finally {
+      abort.abort();
       chartBusy = false;
       chartNext = Math.max(chartNext, Date.now() + 350);
     }
   }
 
   return function handle(path, query, now, user, body, method, profile, portfolio) {
-    const match = /^\/lp-center(?:\/(dlmm|limit-order))?\/(capabilities|health|config|presets|results|alerts|whales|pools)(?:\/([^/]+))?(?:\/(chart|whales))?$/.exec(path);
+    const match = /^\/lp-center(?:\/(dlmm|limit-order))?\/(capabilities|health|config|presets|results|alerts|whales|watchlist|pools)(?:\/([^/]+))?(?:\/(chart|whales))?$/.exec(path);
     if (!match) throw missing();
     const [, mode, resource, id, child] = match;
     if (!mode && !['capabilities', 'health'].includes(resource)) throw missing();
@@ -313,6 +409,7 @@ function createReader(db, config, { cache, poolRow, trend, poolActivity, storedC
     if (mode && (['capabilities', 'health'].includes(resource) ||
         (id && !['presets', 'pools'].includes(resource)) || (child && resource !== 'pools'))) throw missing();
     if (resource === 'capabilities') return { ranges, flags, sorts, feePeriods, unavailable,
+      activityWindows: windows, trendingWindows,
       presets: Object.fromEntries(Object.entries(builtins).map(([key, presets]) => [key, Object.keys(presets)])),
       quote: Object.keys(quoteSymbols), product: Object.keys(products), timeframe: Object.keys(frames), eventTypes,
       conditional: { poolFeesSol: 'fresh_quote_conversion', poolFeesUsd: 'verified_rolling_periods_only',
@@ -335,20 +432,24 @@ function createReader(db, config, { cache, poolRow, trend, poolActivity, storedC
       return { mode, builtins: builtins[mode], custom: state.presets };
     }
     if (resource === 'alerts' && query.has('preset')) throw invalid('preset');
-    const screen = effective(mode, state, query.get('preset'));
+    let screen = effective(mode, state, query.get('preset'));
+    if (query.has('activityWindow')) {
+      if (mode !== 'dlmm') throw invalid('activityWindow');
+      screen = screenConfig(mode, { ...screen, activityWindow: query.get('activityWindow') }, config.nearPct);
+    }
     const radar = getRadar(now);
-    if (resource === 'results' || resource === 'whales') return search(mode, query, now, screen, radar, profile, portfolio, resource === 'whales');
+    if (['results', 'whales', 'watchlist'].includes(resource)) return search(mode, query, now, screen, radar, profile, portfolio, resource);
     if (resource === 'alerts' && mode === 'limit-order') return alerts(query, now, user, profile, portfolio, screen, radar);
     if (resource !== 'pools' || !isPoolAddress(id)) throw missing();
     if (child === 'whales') return { address: id, whales: whalesAt(radar, id, now) };
     const row = poolRow(id);
-    const metadata = (mode === 'dlmm' ? getCatalog(now).get(id) : null) ?? parse(row?.metadata);
+    const metadata = (mode === 'dlmm' ? catalogMetadata(id, now) : null) ?? parse(row?.metadata);
     if (!metadata) throw missing();
     if (child === 'chart') {
       const frame = query.get('timeframe') ?? screen.timeframe ?? '1h';
       if (!Object.hasOwn(frames, frame)) throw invalid('timeframe');
       query.set('timeframe', frame);
-      return row && mode === 'limit-order' ? storedChart(id, query) : chart(metadata, query, now);
+      return row && mode === 'limit-order' ? storedChart(id, query) : chart(metadata, query, now, mode === 'dlmm');
     }
     const item = describe(metadata, now, screen.feePeriod);
     return { ...item, whales: whalesAt(radar, id, now),

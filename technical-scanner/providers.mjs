@@ -131,7 +131,10 @@ export function activities(pool, windowsByPool, token) {
         observedAt: data?.observedAt ?? (pool.volume[window] !== null ? pool.observedAt : null),
       }];
     })),
-    token: Object.fromEntries(windows.map(window => [window, makeWindow(token?.['stats' + window])])),
+    token: Object.fromEntries(windows.map(window => {
+      const stats = token?.['stats' + window];
+      return [window, { ...makeWindow(stats), priceChangePct: numeric(stats?.priceChange) }];
+    })),
     tokenMint: pool.baseMint, tokenUpdatedAt: token?.updatedAt ?? null,
     tokenOrganicScore: numeric(token?.organicScore),
   };

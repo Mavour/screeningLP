@@ -1,7 +1,7 @@
 import { parentPort, workerData as config } from 'node:worker_threads';
 import { backtest } from './backtest.mjs';
 import { centerReader } from './lp-read.mjs';
-import { frames, signal } from './indicator.mjs';
+import { chartSupertrend, frames, signal } from './indicator.mjs';
 import { activities, addressPattern, poolDetails, products, quoteSymbols, windows } from './providers.mjs';
 import { encode, openStore, parse, seconds } from './store.mjs';
 
@@ -312,12 +312,7 @@ function read(path, query, now, user, body, method) {
   const candle = bar => ({ time: bar.time, open: bar.open, high: bar.high, low: bar.low,
     close: bar.close, volumeUsd: bar.volume, priceUsd: null });
   const data = page.slice(-limit).map(bar => {
-    const warmedUp = bar.count >= config.warmup && bar.value > 0;
-    const direction = warmedUp ? bar.direction : null;
-    const st = { time: bar.time, confirmedAt: bar.time + frames[frame], atr: warmedUp ? bar.atr : null,
-      value: warmedUp ? bar.value : null, direction, support: direction === 'bullish' ? bar.value : null,
-      resistance: direction === 'bearish' ? bar.value : null, lastFlipAt: warmedUp ? bar.lastFlipAt : null,
-      warmedUp, segment: bar.time - (bar.count - 1) * frames[frame] };
+    const st = chartSupertrend(bar, frames[frame], config.warmup);
     return resource === 'candles' ? { ...candle(bar), supertrend: st } : st;
   });
   const observed = cache('candles', frame + ':' + address);

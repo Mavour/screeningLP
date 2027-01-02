@@ -18,11 +18,12 @@ Replace `{mode}` with `dlmm` or `limit-order`.
 | GET `/lp-center/{mode}/pools/{address}/chart` | `timeframe`, `limit`, `before` (exclusive open timestamp). Follow `nextBefore`. DLMM returns closed Meteora candles independently of ST, up to 200 per request. LO returns saved ST chart and existing live candle metadata, up to 500. Price unit is `quote_per_base`, volume is USD. |
 | GET `/lp-center/{mode}/pools/{address}/whales` | Radar coverage and positions keyed by exact pool address. |
 | GET `/lp-center/{mode}/whales` | Same pagination, mint and preset inputs as results. Includes pools with fresh active positions outside the current screen, with `matches` and `excludedBy`. Pool metadata can be absent when a Radar pool is outside both catalog and scanner. |
+| GET `/lp-center/{mode}/watchlist` | Lists exact monitored addresses from the scanner watch configuration, the user's watchlist and known wallet positions/orders. Supports list pagination, `preset`, `mint`, and `applyFilters=true\|false` (default false). Returns `matches`, `excludedBy`, `outsideCatalog` and the whale badge for each pool. A pending pool can have address and product only. The toggle filters by the current screen while allowing an otherwise eligible pool outside the catalog. |
 | GET `/lp-center/limit-order/alerts` | `after` exclusive event ID, `limit` 1–200, `scope=all|tracked|screen`. Returns `data,nextAfter,hasMore,scope`. Use separate `tracked` and `screen` cursors to poll position alerts independently of discovery backlog. Persist and advance each `nextAfter` even on empty pages when it changes. |
 
 The existing v1 profile, results, events, health and pool resources keep their existing contract. Continue to manage wallet and watchlist through `/profile`. A user's watchlist and portfolio memberships keep monitor priority independently of discovery filters. Its watched pools and open positions/orders bypass the configured discovery-alert filters in the new alerts feed; `priority: true` identifies these events. Portfolio paging remains bounded by the upstream per-product query budget, with lane status and truncation reported by `/profile`.
 
-PUT and DELETE require user context. The existing per-mode profile cap applies, with up to 20 custom presets each. Writes are isolated by mode and user. PUT sends a complete preference set, with omitted keys taking defaults. Applying a preset with `?preset=` is temporary. To make it the default, read its config and PUT it to `/config`. DLMM preset IDs are `top-volume`, `early-coins`, `low-cap`, `farming`, `semua` and `custom`. The Low Cap preset uses the Emerging Small Cap lane and an inclusive USD 3M market-cap ceiling.
+PUT and DELETE require user context. The existing per-mode profile cap applies, with up to 20 custom presets each. Writes are isolated by mode and user. PUT sends a complete preference set, with omitted keys taking defaults. Applying a preset with `?preset=` is temporary. To make it the default, read its config and PUT it to `/config`. DLMM preset IDs are `top-volume`, `trending`, `early-coins`, `low-cap`, `farming`, `semua` and `custom`. The Low Cap preset uses the Emerging Small Cap lane and an inclusive USD 3M market-cap ceiling.
 
 ### Config example
 
@@ -33,14 +34,16 @@ PUT and DELETE require user context. The existing per-mode profile cap applies, 
   "product": "all",
   "sort": "volumeUsd_24h",
   "direction": "desc",
-  "dedup": "mint",
+  "dedup": "pool",
   "feePeriod": "24h",
   "whale": "both",
   "minWhales": 1,
   "ranges": {
     "marketCapUsd": { "max": 3000000 },
     "poolAgeSec": { "min": 900, "max": 86400 },
-    "poolFeesSol": { "min": 30 }
+    "poolFeesSol": { "min": 30 },
+    "poolVolumeUsd_1h": { "min": 1000 },
+    "tokenSwapCount_1h": { "min": 10 }
   },
   "flags": { "mintAuthorityDisabled": true }
 }
@@ -51,6 +54,20 @@ PUT and DELETE require user context. The existing per-mode profile cap applies, 
 - DLMM lanes are `all`, `high-volume`, `early` and `low-cap`; use `launchpad` for exact matches when available. The worker reads bounded Meteora pages per product each cycle, up to 400 Top Volume, 300 New and 300 Emerging Small Cap. Filters run across that catalog before dedup and the response limit. The health response reports lane caps and failures. Catalog membership has zero candle requirements.
 - LO accepts `timeframe` (`5m`, `15m`, `1h`, `4h`), `nearPct` (0–25), `trend` (`bullish`, `bearish`, `all`) and `events` (an array of the capability event types). Defaults are 1h, the service's existing proximity (5% by default), bullish and all event types. Screening requires fresh ST and verified pool capability. Default bullish screening requires valid support. The current production ATR settings are visible in health, and 10/3 is the default. Configured proximity determines new near and exit alerts for the saved LO profile. The new feed applies the current preference when read.
 - Default whale scope is all pools. Counts represent unique fresh wallets by class; the aggregate is the union. Observed uses Radar's existing `whale_deposits` view and Favourite uses Radar's existing favourite bit. Active means an open position observed within 15 minutes. An old open observation is stale. Empty means zero at a fresh Radar snapshot. Unknown means available observations cannot establish coverage. Returned values are current SOL amounts from Radar when indexed, with optional open timestamp and `inRange`.
+
+### Window activity and trending
+
+For each suffix `5m`, `1h`, `6h` and `24h`, filter or sort by `poolVolumeUsd_<window>`, `poolSwapCount_<window>`, `tokenVolumeUsd_<window>`, `tokenSwapCount_<window>` or `tokenPriceChangePct_<window>`. Existing `volumeUsd_<window>` and `swapCount_<window>` keys remain pool aliases. Pool activity uses Meteora and eligible DexPaprika fallback as described in the coverage table.
+
+Token volume is Jupiter's `buyVolume + sellVolume`. Token swaps are `numBuys + numSells`. Both components must exist to return a sum. Price change is Jupiter's signed `priceChange` in percentage points. List and detail include `tokenActivity[window]` with these three unsuffixed fields, `source`, `observedAt` and `status`. The cache must match the exact base mint. Both the cached fetch and Jupiter's update timestamp must be within 300 seconds for 5m, or 900 seconds for the other windows. Token metrics stay distinct from pool metrics even when multiple pools share the same base mint.
+
+Use `GET /lp-center/dlmm/results?preset=trending&activityWindow=5m` or save `lane: "trending"` and `activityWindow` in DLMM config. The default `sort: "windowVolume"` ranks by the selected period's pool volume. The worker reads the Meteora Discovery volume rank independently for each supported window and product, up to two 60-row pages per product per window. Ranked pages are cached and refreshed about every two minutes using the shared Discovery throttling and backoff. The `trending.products` response reports per-product `status`, `upstreamStatus`, `observedAt`, `count` and `capped`. The last cached ranking can be served with stale coverage after a provider error, and freshness is 300 seconds for 5m and 900 seconds for the other ranking windows. Discovery supports ranking at 5m, 1h and 24h in LP Center. Requesting a 6h rank returns empty results with explicit unsupported coverage. Pagination, watchlist and sorting use exact pool addresses. `/capabilities` lists both `activityWindows` and `trendingWindows`.
+
+Set `feePeriod` explicitly with `ranges.poolFeesSol.min: 30` to filter LP plus maker earnings in SOL equivalent for that window. This is inclusive and requires a valid timestamped conversion. The selected period is echoed on `fees.pool.sol.period`. A token Total Fees filter uses `tokenTotalFeesSol`, whose status remains `unsupported`.
+
+### DLMM chart Supertrend
+
+For a DLMM chart, `data[].supertrend` uses the same indicator and point format as the stored scanner chart. The chart route fetches bounded Meteora candle segments plus warmup history, normalizes the native pair orientation, and accepts only closed candles. Gaps restart the contiguous warmup. The top-level `supertrend` gives `source: "on_demand_closed_candles"`, `status`, `atrLength`, `multiplier` and `warmupCandles`. Before sufficient history, `warmedUp` is false and line values are null. Chart reads leave scanner state, events and discovery eligibility independent. Allow up to 6.5 seconds for an uncached chart and retry a response with `status: "retry"`.
 
 ### Sanitized result shape
 

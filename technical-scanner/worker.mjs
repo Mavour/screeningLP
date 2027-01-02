@@ -350,7 +350,7 @@ async function scan(job) {
 const running = new Set();
 let discovering = false, enriching = false, refreshing = false;
 let discoveryDue = 0, enrichmentDue = 0, refreshDue = 0, stopping = false;
-let catalogDue = 0, centerEnrichmentDue = 0;
+let catalogDue = 0, trendingDue = 0, centerEnrichmentDue = 0;
 let alertProfilesDue = 0;
 function tick() {
   const now = seconds();
@@ -396,6 +396,11 @@ function tick() {
     centerEnrichmentDue = Infinity;
     center.enrich().catch(error => failed('center_enrichment', error))
       .finally(() => { centerEnrichmentDue = seconds() + 60; });
+  }
+  if (now >= trendingDue) {
+    trendingDue = Infinity;
+    center.refreshTrending().catch(error => failed('center_trending', error))
+      .finally(() => { trendingDue = seconds() + 120; });
   }
   setCache.run('health', 'worker', encode({
     ...health, heartbeatAt: now, activePools: jobs.size, backlog: due.filter(job => !job.running).length,

@@ -80,7 +80,8 @@ export function scannerApi(config, token) {
     if (pending.size >= 32) return unavailable(res);
     if (!reader) startReader();
     const id = ++sequence;
-    const timer = setTimeout(() => unavailable(res), 1800);
+    const onDemandChart = /^\/lp-center\/(dlmm|limit-order)\/pools\/[^/]+\/chart$/.test(path);
+    const timer = setTimeout(() => unavailable(res), onDemandChart ? 6500 : 1800);
     pending.set(id, { res });
     res.on('close', () => { clearTimeout(timer); pending.delete(id); });
     reader.postMessage({ id, path, search: url.search, user, body, method: req.method });

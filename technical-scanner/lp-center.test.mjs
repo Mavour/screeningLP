@@ -7,6 +7,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { scannerApi } from './api.mjs';
 import { catalogPools, centerRefresh, dexMetrics } from './lp-catalog.mjs';
+import { centerReader } from './lp-read.mjs';
+import { extendSeries, frames } from './indicator.mjs';
 import { feesFor, screenConfig, screenReasons, within } from './lp-center.mjs';
 import { radarSnapshot, whalesAt } from './lp-whales.mjs';
 import { dexPaprika, normalizePool, products, provider, quoteSymbols } from './providers.mjs';
@@ -30,18 +32,42 @@ test('LP Center routes keep configuration and mode membership independent', asyn
   const freshPool = fixtures(222, now, 3000000, 100);
   const supportedPool = fixtures(333, now, 2000000, 200);
   const unknownCap = fixtures(444, now, null, 9999);
+  const outside = fixtures(223, now, 6000000, 2);
+  const shortTrend = fixtures(221, now, 600000, 0, addr(778));
+  const longTrend = fixtures(224, now, 600000, 0, addr(779));
   const db = openStore(config.dbPath);
   const save = db.prepare('INSERT INTO cache VALUES (?,?,?,?)');
   save.run('center_catalog', 'dlmm-pro:high-volume', encode({ pools: [...rows, freshPool, unknownCap] }), now);
   save.run('center_catalog', 'dlmm-pro:early', encode({ pools: [freshPool] }), now);
+  for (const [window, pool] of [['5m', shortTrend], ['1h', longTrend]]) {
+    save.run('center_catalog', 'dlmm-pro:trending:' + window, encode({ observedAt: now, pools: [{
+      ...pool, rankingActivity: { window, observedAt: now, volumeUsd: 850, swapCount: 51, uniqueTraders: 20 },
+    }] }), now);
+  }
+  save.run('token', freshPool.baseMint, encode({ id: freshPool.baseMint, updatedAt: new Date(now * 1000).toISOString(),
+    stats5m: { buyVolume: 1, sellVolume: 2, numBuys: 3, numSells: 5, priceChange: -2.5 },
+    stats1h: { buyVolume: 1, priceChange: 3 },
+    stats6h: { buyVolume: 25, sellVolume: 15, numBuys: 6, numSells: 8 },
+    stats24h: { buyVolume: 100, sellVolume: 10, numBuys: 17, numSells: 8, priceChange: 20 },
+  }), now);
+  save.run('token', shortTrend.baseMint, encode({ id: longTrend.baseMint, updatedAt: new Date(now * 1000).toISOString(),
+    stats5m: { buyVolume: 1000, sellVolume: 1000 } }), now);
+  save.run('token', longTrend.baseMint, encode({ id: longTrend.baseMint, updatedAt: new Date((now - 301) * 1000).toISOString(),
+    stats5m: { buyVolume: 1000, sellVolume: 1000 }, stats1h: { buyVolume: 16, sellVolume: 3 } }), now);
+  save.run('activity_5m', freshPool.address, encode({ volume: 140, swap_count: 2, observedAt: now }), now);
+  save.run('center_sol', quoteSymbols.SOL, encode({ id: quoteSymbols.SOL, usdPrice: 100,
+    updatedAt: new Date(now * 1000).toISOString() }), now);
   save.run('health', 'worker', encode({ heartbeatAt: now }), now);
-  save.run('profile', 'alice', encode({ wallet: addr(555), watchlist: [], filters: {} }), now);
+  save.run('profile', 'alice', encode({ wallet: addr(555), watchlist: [
+    { address: outside.address, product: outside.product }, { address: addr(999), product: 'dlmm' },
+  ], filters: {} }), now);
   save.run('profile_pools', 'alice', encode({ wallet: addr(555), memberships: [
     { kind: 'positions', address: supportedPool.address },
   ] }), now);
   const close = Math.floor(now / 3600) * 3600;
   db.prepare('INSERT INTO pools VALUES (?,1,0,?,?,?)').run(supportedPool.address, encode(supportedPool),
     encode({ value: 101, time: now, observedAt: now }), now);
+  db.prepare('INSERT INTO pools VALUES (?,1,0,?,NULL,?)').run(outside.address, encode(outside), now);
   const point = { time: close - 3600, count: 120, value: 100, lower: 100, upper: 110, direction: 'bullish' };
   writeFrame(db, supportedPool.address, '1h', config.key, [], {}, point, ['support_touch'], now,
     { direction: 'bullish', fresh: true, levelDistancePct: -0.1 }, null);
@@ -82,6 +108,47 @@ test('LP Center routes keep configuration and mode membership independent', asyn
   assert.ok(result.data.some(entry => entry.pool.address === freshPool.address && entry.scanner === null &&
     entry.pool.categories.includes('early')));
   assert.ok(result.data.every(entry => entry.pool.address !== unknownCap.address));
+  const fresh = result.data.find(entry => entry.pool.address === freshPool.address);
+  assert.equal(fresh.metrics.tokenVolumeUsd_5m, 3);
+  assert.equal(fresh.metrics.tokenSwapCount_5m, 8);
+  assert.equal(fresh.metrics.tokenPriceChangePct_5m, -2.5);
+  assert.equal(fresh.metrics.poolVolumeUsd_5m, 140);
+  assert.equal(fresh.metrics.poolSwapCount_5m, 2);
+  assert.equal(fresh.metrics.volumeUsd_5m, fresh.metrics.poolVolumeUsd_5m);
+  assert.equal(fresh.tokenActivity['1h'].tokenVolumeUsd, null);
+  assert.equal(fresh.tokenActivity['6h'].tokenSwapCount, 14);
+  assert.equal(fresh.tokenActivity['24h'].tokenPriceChangePct, 20);
+  assert.ok(before.total > new Set((await data(dlmm + '/results?limit=100')).data.map(entry => entry.pool.baseMint)).size);
+  const short = await data(dlmm + '/results?preset=trending&activityWindow=5m');
+  const long = await data(dlmm + '/results?preset=trending&activityWindow=1h');
+  assert.deepEqual(short.data.map(entry => entry.pool.address), [shortTrend.address]);
+  assert.equal(short.data[0].metrics.poolSwapCount_5m, 51);
+  assert.equal(short.data[0].tokenActivity['5m'].status, 'unavailable');
+  assert.deepEqual(long.data.map(entry => entry.pool.address), [longTrend.address]);
+  assert.equal(long.data[0].tokenActivity['5m'].status, 'stale');
+  assert.equal(long.data[0].metrics.tokenVolumeUsd_1h, 19);
+  assert.equal((await data(dlmm + '/results?preset=trending&activityWindow=6h')).trending.supported, false);
+  const watchlist = await data(dlmm + '/watchlist');
+  assert.equal(watchlist.total, 3);
+  const out = watchlist.data.find(entry => entry.pool.address === outside.address);
+  assert.equal(out.outsideCatalog, true);
+  assert.deepEqual(out.excludedBy, ['outside_catalog', 'marketCapUsd']);
+  assert.equal((await data(dlmm + '/watchlist?applyFilters=true')).total, 1);
+  assert.equal((await data(dlmm + '/watchlist', 'GET', undefined, 'bob')).total, 0);
+  await data(dlmm + '/presets/scoped-activity', 'PUT', { ranges: {
+    tokenVolumeUsd_5m: { min: 3 }, tokenSwapCount_5m: { min: 8 },
+    poolVolumeUsd_5m: { min: 140 }, poolSwapCount_5m: { max: 2 },
+  } });
+  assert.equal((await data(dlmm + '/results?preset=scoped-activity')).data[0].pool.address, freshPool.address);
+  for (const [feePeriod, total] of [['24h', before.total], ['1h', 0]]) {
+    await data(dlmm + '/presets/lp-fee', 'PUT', { feePeriod, ranges: { poolFeesSol: { min: 30 } } });
+    const fees = await data(dlmm + '/results?preset=lp-fee');
+    assert.equal(fees.total, total);
+    if (total) {
+      assert.equal(fees.data[0].fees.pool.sol.period, '24h');
+      assert.equal(fees.data[0].fees.token.status, 'unsupported');
+    }
+  }
   assert.ok((await data(dlmm + '/results?offset=1&limit=1')).data[0].pool.address !== page.data[0].pool.address);
   const loResult = await data(lo + '/results');
   assert.equal(loResult.data[0].scanner.validSupport, true);
@@ -230,6 +297,98 @@ test('catalog enrichment respects the Meteora discovery filter length across all
     assert.equal(visited.size, 183);
     const saved = db.prepare("SELECT count(*) AS n FROM cache WHERE kind LIKE 'activity_%'").get();
     assert.equal(saved.n, 183);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Trending crawls each supported pool window and pages exact products independently', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ft-lp-trending-'));
+  const config = settings({ SCANNER_DB: join(dir, 'scanner.sqlite') });
+  const db = openStore(config.dbPath);
+  const calls = [];
+  try {
+    const worker = centerRefresh(db, async (_base, _path, query) => {
+      calls.push(query);
+      const product = query.filter_by.split('=')[1];
+      const id = { '5m': 100, '1h': 200, '24h': 300 }[query.timeframe] +
+        Number(Boolean(query.after_key)) + (product === 'dlmm_pro' ? 10 : 0);
+      const raw = { pool_address: addr(id), pool_type: product,
+        token_x: { address: addr(777) }, token_y: { address: quoteSymbols.SOL }, volume: 123, swap_count: 9 };
+      return { data: [raw, { ...raw, pool_address: addr(699), pool_type: 'damm_v2' }],
+        has_more: true, after_key: query.after_key ? 'third' : 'second' };
+    }, config);
+    await worker.refreshTrending();
+    assert.equal(calls.length, 12);
+    assert.deepEqual([...new Set(calls.map(call => call.timeframe))], ['5m', '1h', '24h']);
+    assert.ok(calls.every(call => call.category === 'all' && call.sort_by === 'volume:desc' && call.page_size === 60));
+    assert.equal(calls.filter(call => call.after_key === 'second').length, 6);
+    const snapshot = db.prepare('SELECT payload FROM cache WHERE kind=? AND id=?');
+    const ranks = catalogPools(key => JSON.parse(snapshot.get('center_catalog', key)?.payload ?? 'null'), ['trending:5m']);
+    assert.deepEqual([...ranks.keys()], [100, 101, 110, 111].map(addr));
+    assert.equal(ranks.get(addr(100)).rankingActivity.swapCount, 9);
+    assert.equal(JSON.parse(snapshot.get('center_health', 'dlmm:trending:5m').payload).capped, true);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('DLMM chart warms up through bounded closed candles without a scanner row and withholds ST after gaps', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'ft-lp-chart-'));
+  const config = settings({ SCANNER_DB: join(dir, 'scanner.sqlite'), SCANNER_RADAR_DB: join(dir, 'radar.sqlite') });
+  const db = openStore(config.dbPath);
+  const duration = frames['1h'];
+  const end = 500 * duration;
+  const now = end + 15;
+  const pool = { ...fixtures(222, now, 100000, 60), createdAt: end - 140 * duration };
+  const other = { ...pool, address: addr(333) };
+  const recorded = db.prepare('SELECT payload FROM cache WHERE kind=? AND id=?');
+  db.prepare('INSERT INTO cache VALUES (?,?,?,?)').run('center_catalog', 'dlmm-pro:early',
+    encode({ pools: [pool, other] }), now);
+  const bars = Array.from({ length: 141 }, (_, i) => {
+    const open = 100 + i;
+    return { timestamp: end + (i - 140) * duration, open, high: open + 3, low: open - 1, close: open + 2, volume: 45 };
+  });
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async url => {
+    const from = Number(url.searchParams.get('start_time'));
+    const to = Number(url.searchParams.get('end_time'));
+    assert.ok(to - from < 48 * duration);
+    calls++;
+    return Response.json({ timeframe: '1h', data: bars.filter(bar => bar.timestamp >= from &&
+      (bar.timestamp <= to || bar.timestamp === end) &&
+      (!url.pathname.includes(other.address) || bar.timestamp !== end - 4 * duration)) });
+  });
+  const read = centerReader(db, config, {
+    cache: (kind, id) => JSON.parse(recorded.get(kind, id)?.payload ?? 'null'),
+    poolRow: () => null,
+  });
+  try {
+    const endpoint = '/lp-center/dlmm/pools/';
+    const path = endpoint + pool.address + '/chart';
+    const chart = await read(path, new URLSearchParams('limit=5'), now, null, undefined, 'GET');
+    assert.ok(calls > 1);
+    assert.equal(chart.scanner, null);
+    assert.equal(chart.data.at(-1).time, end - duration);
+    assert.equal(chart.data[0].supertrend.warmedUp, true);
+    assert.equal(chart.supertrend.status, 'ok');
+    const expected = extendSeries([], bars.filter(bar => bar.timestamp < end)
+      .slice(-(5 + 1 + config.warmup)).map(({ timestamp, ...bar }) => ({ ...bar, time: timestamp })),
+    duration, config.length, config.multiplier, end).at(-1);
+    assert.equal(chart.data.at(-1).supertrend.value, expected.value);
+    const previousCalls = calls;
+    await read(path, new URLSearchParams('limit=5'), now, null, undefined, 'GET');
+    assert.equal(calls, previousCalls);
+
+    await new Promise(resolve => setTimeout(resolve, 360));
+    const earlier = await read(endpoint + other.address + '/chart', new URLSearchParams('limit=5&before=' + (end - duration)),
+      now, null, undefined, 'GET');
+    assert.ok(earlier.data.every(bar => bar.time < end - duration));
+    assert.equal(earlier.supertrend.status, 'insufficient_data');
+    assert.equal(earlier.data.at(-1).supertrend.value, null);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM frames').get().n, 0);
   } finally {
     db.close();
     rmSync(dir, { recursive: true, force: true });

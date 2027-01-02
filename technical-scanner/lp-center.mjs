@@ -3,21 +3,24 @@ import { windows, products, quoteSymbols, addressPattern } from './providers.mjs
 
 export const eventTypes = ['near_support', 'support_touch', 'support_break', 'support_reclaim', 'trend_flip', 'proximity_exit'];
 export const feePeriods = ['5m', '30m', '1h', '2h', '4h', '12h', '24h', 'lifetime'];
+export const trendingWindows = ['5m', '1h', '24h'];
 export const ranges = ['marketCapUsd', 'fdvUsd', 'athMarketCapUsd', 'tvlUsd', 'activeLiquidityUsd',
   'tokenLiquidityUsd', 'tokenAgeSec', 'poolAgeSec', 'holderCount', 'organicScore', 'feeTvl24hPct',
   'binStepBps', 'tickSpacing', 'baseFeePct', 'dynamicFeePct', 'totalFeePct', 'tokenTotalFeesSol',
   'poolFeesUsd', 'poolFeesSol', 'top10Pct', 'devBalancePct', 'insiderPct', 'sniperPct', 'bundlerPct',
-  ...windows.flatMap(w => ['volumeUsd', 'swapCount', 'buyCount', 'sellCount', 'uniqueTraders', 'organicVolumeUsd']
+  ...windows.flatMap(w => ['volumeUsd', 'swapCount', 'poolVolumeUsd', 'poolSwapCount', 'tokenVolumeUsd',
+    'tokenSwapCount', 'tokenPriceChangePct', 'buyCount', 'sellCount', 'uniqueTraders', 'organicVolumeUsd']
     .map(key => key + '_' + w))];
 export const flags = ['mintAuthorityDisabled', 'freezeAuthorityDisabled', 'blacklistAuthorityDisabled', 'migrated',
   'washTrading', 'hasSocial', 'hasAvatar', 'originalSocial', 'originalAvatar', 'burned', 'devBurned', 'devSoldAll', 'devHolding'];
 export const unavailable = ['athMarketCapUsd', 'top10Pct', 'insiderPct', 'sniperPct', 'bundlerPct',
   'tokenTotalFeesSol', 'blacklistAuthorityDisabled', 'migrated', 'washTrading', 'originalSocial',
   'originalAvatar', 'burned', 'devBurned', 'devSoldAll', 'devHolding'];
-export const sorts = ['volumeUsd_24h', ...ranges.filter(key => key !== 'volumeUsd_24h'), 'distancePct', 'whaleCount'];
+export const sorts = ['volumeUsd_24h', ...ranges.filter(key => key !== 'volumeUsd_24h'), 'distancePct', 'whaleCount', 'windowVolume'];
 export const builtins = {
   dlmm: {
     'top-volume': { lane: 'high-volume' },
+    trending: { lane: 'trending', sort: 'windowVolume' },
     'early-coins': { lane: 'early', sort: 'poolAgeSec', direction: 'asc' },
     'low-cap': { lane: 'low-cap', ranges: { marketCapUsd: { max: 3000000 } } },
     farming: { sort: 'feeTvl24hPct' },
@@ -37,19 +40,21 @@ export const within = (value, range) => Number.isFinite(value) &&
 export function screenConfig(mode, input, defaultNear) {
   const lo = mode === 'limit-order';
   const allowed = ['lane', 'quote', 'product', 'sort', 'direction', 'dedup', 'ranges', 'flags', 'launchpad',
-    'feePeriod', 'whale', 'minWhales', ...(lo ? ['timeframe', 'nearPct', 'trend', 'events'] : [])];
+    'feePeriod', 'whale', 'minWhales', ...(lo ? ['timeframe', 'nearPct', 'trend', 'events'] : ['activityWindow'])];
   if (!object(input) || Object.keys(input).some(key => !allowed.includes(key))) throw invalid('config');
   const result = {
-    lane: 'all', quote: 'all', product: 'all', sort: lo ? 'distancePct' : 'volumeUsd_24h',
+    lane: 'all', quote: 'all', product: 'all',
+    sort: lo ? 'distancePct' : input.lane === 'trending' ? 'windowVolume' : 'volumeUsd_24h',
     direction: lo ? 'asc' : 'desc', dedup: 'pool', ranges: {}, flags: {}, launchpad: null,
     feePeriod: '24h', whale: 'all', minWhales: 0,
-    ...(lo ? { timeframe: '1h', nearPct: defaultNear, trend: 'bullish', events: [...eventTypes] } : {}),
+    ...(lo ? { timeframe: '1h', nearPct: defaultNear, trend: 'bullish', events: [...eventTypes] } : { activityWindow: '24h' }),
     ...input,
   };
-  choice(result.lane, lo ? ['all'] : ['all', 'high-volume', 'early', 'low-cap'], 'lane');
+  choice(result.lane, lo ? ['all'] : ['all', 'high-volume', 'early', 'low-cap', 'trending'], 'lane');
   choice(result.quote, ['all', ...Object.keys(quoteSymbols)], 'quote');
   choice(result.product, ['all', ...Object.keys(products)], 'product');
-  choice(result.sort, lo ? sorts : sorts.filter(key => key !== 'distancePct'), 'sort');
+  choice(result.sort, sorts.filter(key => (lo || key !== 'distancePct') &&
+    (result.lane === 'trending' || key !== 'windowVolume')), 'sort');
   choice(result.direction, ['asc', 'desc'], 'direction');
   choice(result.dedup, ['pool', 'mint'], 'dedup');
   choice(result.feePeriod, feePeriods, 'feePeriod');
@@ -60,7 +65,8 @@ export function screenConfig(mode, input, defaultNear) {
   if (!object(result.ranges)) throw invalid('ranges');
   for (const [key, bound] of Object.entries(result.ranges)) {
     if (!ranges.includes(key) || !object(bound) || Object.keys(bound).length === 0 ||
-        Object.entries(bound).some(([op, value]) => !['min', 'max'].includes(op) || !finite(value, 0, 1e15)) ||
+        Object.entries(bound).some(([op, value]) => !['min', 'max'].includes(op) ||
+          !finite(value, key.startsWith('tokenPriceChangePct_') ? -100 : 0, 1e15)) ||
         bound.min > bound.max) throw invalid(key);
   }
   if (!object(result.flags) || Object.entries(result.flags).some(([key, value]) =>
@@ -71,7 +77,7 @@ export function screenConfig(mode, input, defaultNear) {
     if (!finite(result.nearPct, 0, 25)) throw invalid('nearPct');
     if (!Array.isArray(result.events) || result.events.length > eventTypes.length ||
         result.events.some(event => !eventTypes.includes(event))) throw invalid('events');
-  }
+  } else choice(result.activityWindow, windows, 'activityWindow');
   return result;
 }
 
@@ -104,7 +110,7 @@ export function screenReasons(pool, metrics, scanner, whales, config, event) {
 export function feesFor(pool, period, sol, now) {
   const scope = 'pool_lp_and_limit_order_makers';
   const amount = pool.feesByPeriodUsd?.[period];
-  const fresh = Number.isFinite(pool.observedAt) && now - pool.observedAt <= 900;
+  const fresh = Number.isFinite(pool.observedAt) && pool.observedAt <= now && now - pool.observedAt <= 900;
   const value = Number.isFinite(amount) && amount >= 0 ? amount : null;
   const usd = { value, unit: 'USD', scope, period, source: value === null ? null : 'meteora_product_pools',
     observedAt: value === null ? null : pool.observedAt, status: value === null ? 'unavailable' : fresh ? 'ok' : 'stale' };
@@ -120,8 +126,9 @@ export function feesFor(pool, period, sol, now) {
 }
 
 export function pageScreen(records, config, offset, limit) {
+  const sort = config.sort === 'windowVolume' ? 'poolVolumeUsd_' + config.activityWindow : config.sort;
   const ordered = records.filter(record => !record.reasons.length).sort((a, b) => {
-    const x = a.metrics[config.sort], y = b.metrics[config.sort];
+    const x = a.metrics[sort], y = b.metrics[sort];
     return Number(!Number.isFinite(x)) - Number(!Number.isFinite(y)) ||
       (Number.isFinite(x) && Number.isFinite(y) ? (config.direction === 'asc' ? x - y : y - x) : 0) ||
       a.pool.address.localeCompare(b.pool.address, 'en');
