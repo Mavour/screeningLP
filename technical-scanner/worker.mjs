@@ -2,12 +2,15 @@ import { loadEnvFile } from 'node:process';
 import { aggregate15m, candleWindows, frames, normalizeCandles, reconcileSeries, signal, transition } from './indicator.mjs';
 import { discovery, jupiter, normalizePool, products, provider, sourceStatus, windows } from './providers.mjs';
 import { catalog, walletPools } from './universe.mjs';
+import { centerRefresh } from './lp-catalog.mjs';
 import { encode, openStore, parse, seconds, settings, writeFrame } from './store.mjs';
 
 if (process.env.SCANNER_ENV_FILE) loadEnvFile(process.env.SCANNER_ENV_FILE);
 const config = settings();
 const db = openStore(config.dbPath);
 const get = provider({ key: config.jupiterKey });
+const catalogGet = provider({ dexKey: config.dexKey });
+const center = centerRefresh(db, (base, ...args) => (base === jupiter ? get : catalogGet)(base, ...args), config);
 const jobs = new Map();
 const watch = new Map(config.watched.map(pool => [pool.address, pool.product]));
 const failures = {};
@@ -26,6 +29,10 @@ const readHistory = db.prepare('SELECT history FROM frames WHERE pool=? AND fram
 const writePool = db.prepare(`INSERT INTO pools (address,active,watched,metadata,observed_at) VALUES (?,1,?,?,?)
   ON CONFLICT(address) DO UPDATE SET active=1,watched=excluded.watched,metadata=excluded.metadata,observed_at=excluded.observed_at`);
 const writePrice = db.prepare('UPDATE pools SET price=? WHERE address=?');
+const readAlertProfiles = db.prepare("SELECT id,payload FROM cache WHERE kind='center_limit-order'");
+const writeAlert = db.prepare('INSERT INTO events (pool,type,frame,detected_at,payload) VALUES (?,?,?,?,?)');
+const alertStates = new Map();
+let alertProfiles = [];
 
 function failed(context, error) {
   health.requestsFailed++;
@@ -71,15 +78,12 @@ async function discover() {
     const ordered = Array.from({ length: Math.max(0, ...groups.map(group => group.length)) }, (_, index) =>
       groups.flatMap(group => group[index] ? [group[index]] : [])).flat();
     const memberships = [...new Map(ordered.map(entry => [entry.kind + entry.address, entry])).values()];
-    const selected = new Set();
     for (const entry of memberships) {
-      if (selected.size >= 20 && !selected.has(entry.address)) continue;
-      selected.add(entry.address);
       targets.set(entry.address, entry.product);
     }
     setCache.run('profile_pools', id, encode({ wallet: profile.wallet, lanes,
-      statuses: result?.statuses ?? {}, truncated: memberships.some(entry => !selected.has(entry.address)),
-      memberships: memberships.filter(entry => selected.has(entry.address)) }), seconds());
+      statuses: result?.statuses ?? {}, truncated: Object.values(result?.statuses ?? {}).some(lane => lane.status === 'truncated'),
+      memberships }), seconds());
   }
   prioritized.clear();
   for (const address of targets.keys()) prioritized.add(address);
@@ -259,7 +263,31 @@ function update(job, frame, feed, now) {
       { ...current, baseMint: job.pool.baseMint, quoteMint: job.pool.quoteMint, product: job.pool.product }, row);
     if (committed && events.length) health.lastDetectionAt = now;
   }
+  if (eligible && current.fresh) updateAlertThresholds(job.pool, frame, current, now);
   return eligible && current.validSupport && -current.distancePct <= config.nearPct + 1;
+}
+
+function updateAlertThresholds(pool, frame, current, now) {
+  for (const { id, screen } of alertProfiles) {
+    if (screen.timeframe !== frame || screen.nearPct === config.nearPct) continue;
+    const key = [id, frame, screen.nearPct, pool.address].join(':');
+    const previous = alertStates.get(key) ?? parse(getCache.get('center_alert_state', key)?.payload);
+    const { events, state } = transition(previous, current, { nearPct: screen.nearPct }, now);
+    if (!state || (previous && previous.near === state.near)) continue;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      setCache.run('center_alert_state', key, encode(state), now);
+      for (const type of events.filter(type => ['near_support', 'proximity_exit'].includes(type))) {
+        writeAlert.run(pool.address, type, frame, now, encode({ ...current, baseMint: pool.baseMint,
+          quoteMint: pool.quoteMint, product: pool.product, alertUser: id, alertNearPct: screen.nearPct }));
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+    alertStates.set(key, state);
+  }
 }
 
 async function scan(job) {
@@ -322,8 +350,17 @@ async function scan(job) {
 const running = new Set();
 let discovering = false, enriching = false, refreshing = false;
 let discoveryDue = 0, enrichmentDue = 0, refreshDue = 0, stopping = false;
+let catalogDue = 0, centerEnrichmentDue = 0;
+let alertProfilesDue = 0;
 function tick() {
   const now = seconds();
+  if (now >= alertProfilesDue) {
+    alertProfiles = readAlertProfiles.all().map(({ id, payload }) => ({ id, screen: parse(payload)?.config }))
+      .filter(profile => profile.screen);
+    alertStates.clear();
+    db.prepare("DELETE FROM cache WHERE kind='center_alert_state' AND updated_at<?").run(now - 86400);
+    alertProfilesDue = now + 30;
+  }
   if (!refreshing && targetProducts.size && now >= refreshDue) {
     refreshing = true;
     refreshTargets(targetProducts).catch(error => failed('watch', error))
@@ -350,6 +387,16 @@ function tick() {
       .finally(() => { job.running = false; running.delete(job); });
   }
   const freshCount = [...jobs.values()].filter(job => job.price && now - job.price.time <= config.maxPriceAge).length;
+  if (now >= catalogDue) {
+    catalogDue = Infinity;
+    center.refreshCatalog().catch(error => failed('center_catalog', error))
+      .finally(() => { catalogDue = seconds() + 180; });
+  }
+  if (now >= centerEnrichmentDue) {
+    centerEnrichmentDue = Infinity;
+    center.enrich().catch(error => failed('center_enrichment', error))
+      .finally(() => { centerEnrichmentDue = seconds() + 60; });
+  }
   setCache.run('health', 'worker', encode({
     ...health, heartbeatAt: now, activePools: jobs.size, backlog: due.filter(job => !job.running).length,
     freshPricePools: freshCount, inFlight: running.size, failures, sources, priorityPools: prioritized.size,

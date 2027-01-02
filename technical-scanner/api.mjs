@@ -21,7 +21,7 @@ export function scannerApi(config, token) {
     res.end(JSON.stringify(body));
   };
   function startReader() {
-    const { jupiterKey, rpcWs, ...readerConfig } = config;
+    const { jupiterKey, rpcWs, rpcHttp, dexKey, ...readerConfig } = config;
     const thread = new Worker(new URL('./read-api.mjs', import.meta.url), { workerData: readerConfig });
     reader = thread;
     thread.on('message', ({ id, status = 200, body }) => {
@@ -52,12 +52,14 @@ export function scannerApi(config, token) {
     if (user !== undefined && !/^[a-zA-Z0-9_-]{1,128}$/.test(user)) {
       return send(res, 400, { apiVersion: 'v1', error: 'invalid_user_context' });
     }
-    const put = path === '/profile' && req.method === 'PUT';
-    if (req.method !== 'GET' && !put) return send(res, 405, { apiVersion: 'v1', error: 'method_not_allowed' },
-      { allow: path === '/profile' ? 'GET, PUT' : 'GET' });
+    const mutable = /^\/lp-center\/(dlmm|limit-order)\/(config|presets\/[a-z0-9-]+)$/.test(path);
+    const put = (path === '/profile' || mutable) && req.method === 'PUT';
+    const remove = mutable && req.method === 'DELETE';
+    if (req.method !== 'GET' && !put && !remove) return send(res, 405, { apiVersion: 'v1', error: 'method_not_allowed' },
+      { allow: mutable ? 'GET, PUT, DELETE' : path === '/profile' ? 'GET, PUT' : 'GET' });
+    if ((put || remove) && !user) return send(res, 400, { apiVersion: 'v1', error: 'invalid_user_context' });
     let body;
     if (put) {
-      if (!user) return send(res, 400, { apiVersion: 'v1', error: 'invalid_user_context' });
       if (req.headers['content-type']?.split(';')[0] !== 'application/json') {
         return send(res, 415, { apiVersion: 'v1', error: 'invalid_content_type' });
       }
@@ -81,7 +83,7 @@ export function scannerApi(config, token) {
     const timer = setTimeout(() => unavailable(res), 1800);
     pending.set(id, { res });
     res.on('close', () => { clearTimeout(timer); pending.delete(id); });
-    reader.postMessage({ id, path, search: url.search, user, body });
+    reader.postMessage({ id, path, search: url.search, user, body, method: req.method });
   });
   server.on('close', () => {
     const thread = reader;

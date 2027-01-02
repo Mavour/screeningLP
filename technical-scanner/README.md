@@ -2,6 +2,8 @@
 
 The scanner discovers Meteora DLMM and DLMM Pro pools and publishes technical screening for manual entry. It runs alongside ScreeningLP in two PM2 processes. The worker owns its separate SQLite WAL database. A dedicated read thread handles SQLite queries for the loopback API. Whale Radar, Early Watch, Smart Wallets, Favorites, the existing status API and Telegram keep their existing processes and configuration.
 
+The authenticated LP Center routes provide independent DLMM discovery and Limit Order screening. See the [API contract and data coverage](LP-CENTER.md) and [staged VPS rollout](DEPLOY.md).
+
 ## Data and qualification
 
 - Discovery refreshes independently paginated high-volume, early and low-cap lists for each product. Authenticated watchlists and wallets with open positions or orders bypass the public listing floor. The catalog is bounded, and one scan slot is reserved for priority pools.

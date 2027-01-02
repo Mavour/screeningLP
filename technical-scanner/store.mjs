@@ -35,6 +35,10 @@ export function settings(env = process.env) {
     scanWorkers: number('SCANNER_CONCURRENCY', 3, 2, 6),
     minVolume: number('SCANNER_MIN_DISCOVERY_VOLUME_USD', 50000, 0, 1e12),
     watched, rpcWs: env.SCANNER_RPC_WS_URL, jupiterKey: env.SCANNER_JUPITER_API_KEY,
+    radarPath: resolve(env.SCANNER_RADAR_DB ?? 'whale-radar/data/radar.sqlite'),
+    dexEnabled: env.SCANNER_DEXPAPRIKA === '1',
+    dexKey: env.DEXPAPRIKA_API_KEY?.trim(),
+    rpcHttp: env.SCANNER_RPC_HTTP_URL,
     key: `v2/${length}/${multiplier}`,
   };
 }

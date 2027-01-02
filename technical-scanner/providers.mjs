@@ -7,6 +7,7 @@ export const products = {
 };
 export const discovery = 'https://pool-discovery-api.datapi.meteora.ag';
 export const jupiter = 'https://api.jup.ag/tokens/v2';
+export const dexPaprika = 'https://api.dexpaprika.com';
 export const windows = ['5m', '1h', '6h', '24h'];
 export const quoteSymbols = Object.fromEntries(['SOL', 'USDC', 'USDT'].map((symbol, i) =>
   [symbol, [...constants.QUOTE_MINTS][i]]));
@@ -15,12 +16,13 @@ const quotes = [...constants.QUOTE_MINTS];
 // Stablecoins take precedence over SOL when both sides are recognized quotes.
 quotes.push(quotes.shift());
 
-export function provider({ fetcher = fetch, now = Date.now, delay = sleep, key } = {}) {
+export function provider({ fetcher = fetch, now = Date.now, delay = sleep, key, dexKey } = {}) {
   const gates = new Map();
   return async function get(base, path, query = {}) {
     const url = new URL(base + path);
     for (const [name, value] of Object.entries(query)) url.searchParams.set(name, value);
-    const interval = base === jupiter ? (key ? 1100 : 2200) : 250;
+    const interval = base === jupiter ? (key ? 1100 : 2200)
+      : base === dexPaprika ? (dexKey ? 2100 : 4100) : 250;
     let gate = gates.get(base);
     if (!gate) gates.set(base, gate = { next: 0, blocked: 0, failures: 0 });
     const backoffError = () => Object.assign(new Error('upstream_backoff'),
@@ -32,7 +34,8 @@ export function provider({ fetcher = fetch, now = Date.now, delay = sleep, key }
     try {
       const res = await fetcher(url, {
         signal: AbortSignal.timeout(8000), redirect: 'error',
-        headers: base === jupiter && key ? { 'x-api-key': key } : {},
+        headers: base === jupiter && key ? { 'x-api-key': key }
+          : base === dexPaprika && dexKey ? { Authorization: dexKey } : {},
       });
       if (!res.ok) {
         const retry = res.headers.get('retry-after');
@@ -46,7 +49,7 @@ export function provider({ fetcher = fetch, now = Date.now, delay = sleep, key }
       if (gate.blocked <= now()) gate.failures = 0;
       return data;
     } catch (error) {
-      if (!error.status || [401, 403, 429].includes(error.status) || error.status >= 500) {
+      if (!error.status || [401, 402, 403, 429].includes(error.status) || error.status >= 500) {
         gate.failures++;
         const backoff = Math.min(60000, 1000 * 2 ** Math.min(6, gate.failures));
         gate.blocked = Math.max(gate.blocked, now() + Math.max(backoff, error.headerMs || 0));
@@ -65,6 +68,7 @@ export function sourceStatus(error) {
   if (error.upstreamStatus) return error.upstreamStatus;
   if ([401, 403].includes(error.status)) return 'auth_error';
   if (error.status === 429) return 'rate_limited';
+  if (error.status === 402) return 'quota_exhausted';
   if (error.status === 404) return 'not_found';
   if ([405, 501].includes(error.status)) return 'unsupported';
   if (['TimeoutError', 'AbortError'].includes(error.name)) return 'timeout';
@@ -93,6 +97,10 @@ export function normalizePool(row, product, now) {
     fees24hUsd: numeric(row.fees?.['24h']), feeTvl24hPct: numeric(row.fee_tvl_ratio?.['24h']),
     baseFeePct: numeric(row.pool_config?.base_fee_pct),
     dynamicFeePct: numeric(row.dynamic_fee_pct),
+    launchpad: typeof row.launchpad === 'string' && row.launchpad ? row.launchpad : null,
+    productMetrics: !row.lookup_only,
+    feesByPeriodUsd: row.lookup_only ? null : Object.fromEntries(['5m', '30m', '1h', '2h', '4h', '12h', '24h']
+      .map(period => [period, numeric(row.fees?.[period])])),
     binStepBps: numeric(row.pool_config?.bin_step), tickSpacing: numeric(row.pool_config?.tick_spacing),
     createdAt: unix(row.created_at), observedAt: now,
     blacklisted: bool(row.is_blacklisted), swapsEnabled: bool(row.swap_enabled),

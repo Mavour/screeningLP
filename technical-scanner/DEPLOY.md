@@ -74,30 +74,59 @@ git log --oneline HEAD..origin/main
 # Set release_commit to the hash reviewed for this release.
 test "$(git rev-parse origin/main)" = "$release_commit"
 git merge --ff-only "$release_commit"
-node --test technical-scanner/scanner.test.mjs
+node --test technical-scanner/*.test.mjs
 ```
 
 Preserve the existing scanner env path and PM2 overrides. The template uses `technical-scanner/.env`. For a first deployment create that file with mode 600 and configure the same new bearer on the FinTrack backend.
 
-## 4. Restart and check the two scanner processes
+## 4. Restart the two scanner processes
 
 Use the existing scanner PM2 launch options if they differ from the tracked template.
 
 ```bash
 pm2 startOrRestart technical-scanner/ecosystem.config.cjs --only technical-scanner-worker --update-env
 pm2 startOrRestart technical-scanner/ecosystem.config.cjs --only technical-scanner-api --update-env
+pm2 status
+```
+
+## 5. Verify health and authenticated API
+
+Wait for the worker to populate the independent catalog. Run the check from the verified checkout with `scanner_env` set to the deployed configuration file. In the output, share status, coverage and counts.
+
+```bash
 node --env-file="$scanner_env" --input-type=module <<'NODE'
 const root = 'http://127.0.0.1:' + (process.env.SCANNER_PORT ?? 9012) + '/internal/technical-scanner/v1';
 const headers = { authorization: 'Bearer ' + process.env.SCANNER_API_TOKEN };
-if ((await fetch(root + '/results')).status !== 401) throw new Error('Anonymous request was not rejected');
-for (const endpoint of ['/health', '/results?mode=dlmm&limit=1']) {
+const anonymous = await fetch(root + '/lp-center/health', { signal: AbortSignal.timeout(4000) });
+if (anonymous.status !== 401) throw new Error('Anonymous request was not rejected');
+console.log(JSON.stringify({ anonymousStatus: anonymous.status }));
+let address;
+for (const endpoint of ['/health', '/lp-center/health', '/lp-center/capabilities',
+  '/lp-center/dlmm/results?limit=1', '/lp-center/limit-order/results?limit=1']) {
   const response = await fetch(root + endpoint, { headers, signal: AbortSignal.timeout(4000) });
   const data = await response.json();
-  if (!response.ok || (endpoint === '/health' && !data.healthy)) throw new Error(JSON.stringify(data));
-  console.log(JSON.stringify(endpoint === '/health' ? data : { total: data.total, sample: data.data[0] }));
+  if (!response.ok || (endpoint.endsWith('/health') && !data.healthy)) throw new Error(endpoint + ' did not pass');
+  if (endpoint.endsWith('/lp-center/health') &&
+      (!data.catalogPools || !['dlmm:high-volume', 'dlmm-pro:high-volume'].every(key => data.coverage?.[key]?.status === 'ok'))) {
+    throw new Error('Waiting for both catalog products');
+  }
+  if (data.mode === 'dlmm') {
+    const sample = data.data?.[0];
+    if (!sample || sample.scanner !== null) throw new Error('DLMM catalog sample missing or invalid');
+    address = sample.pool.address;
+  }
+  console.log(JSON.stringify({ endpoint, status: response.status, healthy: data.healthy,
+    catalogPools: data.catalogPools, total: data.total,
+    lanes: data.coverage && Object.fromEntries(Object.entries(data.coverage).map(([key, value]) => [key, value.status])),
+    whaleStatus: data.whaleRadar?.status, atrLength: data.atrLength, atrMultiplier: data.atrMultiplier }));
 }
+const chart = await fetch(root + '/lp-center/dlmm/pools/' + address + '/chart?timeframe=1h&limit=5',
+  { headers, signal: AbortSignal.timeout(4000) });
+const page = await chart.json();
+if (!chart.ok || page.status !== 'ok' || !page.data?.length) throw new Error('DLMM chart sample unavailable');
+console.log(JSON.stringify({ chartStatus: page.status, candles: page.data.length }));
 NODE
 pm2 status
 ```
 
-Check lane health and a fresh candle response, and compare the other PM2 processes with the preflight list. The new history key rebuilds in the background and preserves legacy history and event IDs. If rollback is needed, stop the two scanner processes and run their previous code revision with the verified scanner configuration. Restore the SQLite backup only if the database requires recovery.
+Compare the other PM2 processes with the preflight list. Check the ATR length and multiplier are 10 and 3. A zero-result LO list can be valid while the first candles warm up or no fresh signal matches. Review the Radar path if the service should have whale data and reports unknown. If rollback is needed, stop the two scanner processes and run their previous code revision with the verified scanner configuration. Restore the SQLite backup only if the database requires recovery.

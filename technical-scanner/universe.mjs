@@ -4,13 +4,14 @@ export async function catalog(get, product, config, now, report) {
   const base = products[product];
   const pools = new Map();
   for (const [lane, pageCount, sort, filter] of [
-    ['high-volume', config.discoveryPages, 'volume_24h:desc', `volume_24h>=${config.minVolume}`],
-    ['early', 2, 'pool_created_at:desc', ''],
-    ['low-cap', 2, 'volume:desc', `pool_type=${product.replace('-', '_')} && base_token_market_cap<=1000000`],
+    ['high-volume', config.discoveryPages, 'volume_24h:desc', config.minVolume ? `volume_24h>=${config.minVolume}` : ''],
+    ['early', config.lanePages ?? 2, 'pool_created_at:desc', ''],
+    ['low-cap', config.lanePages ?? 2, 'volume:desc', `pool_type=${product.replace('-', '_')} && base_token_market_cap<=${config.smallCap ?? 1000000}`],
   ]) {
     const found = new Map();
     let cursor;
     try {
+      let more = false;
       for (let page = 1; page <= pageCount; page++) {
         const low = lane === 'low-cap';
         const response = await get(low ? discovery : base, '/pools', {
@@ -24,16 +25,22 @@ export async function catalog(get, product, config, now, report) {
             ...row, address: row.pool_address, created_at: row.pool_created_at, current_price: row.pool_price,
             pool_config: { ...row.dlmm_params, ...row.dlmm_pro_params, base_fee_pct: row.fee_pct },
             volume: { '24h': row.volume }, fees: { '24h': row.fee }, fee_tvl_ratio: { '24h': row.fee_tvl_ratio },
+            lookup_only: true,
           } : row, product, now());
           if (pool) found.set(pool.address, pool);
         }
         if (low) {
+          more = response.has_more === true;
           if (!response.has_more) break;
           if (!response.after_key || response.after_key === cursor) throw new Error('invalid_discovery_cursor');
           cursor = response.after_key;
-        } else if (!response.data.length || page >= response.pages) break;
+        } else {
+          more = response.data.length > 0 && (Number.isInteger(response.pages) ? page < response.pages :
+            response.data.length === (lane === 'high-volume' ? config.pageSize : config.segmentSize));
+          if (!more) break;
+        }
       }
-      report(lane, found.size ? 'ok' : 'empty');
+      report(lane, found.size ? 'ok' : 'empty', undefined, { count: found.size, capped: more });
       pools.set(lane, found);
     } catch (error) {
       report(lane, sourceStatus(error), error);

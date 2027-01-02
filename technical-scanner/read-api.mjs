@@ -1,5 +1,6 @@
 import { parentPort, workerData as config } from 'node:worker_threads';
 import { backtest } from './backtest.mjs';
+import { centerReader } from './lp-read.mjs';
 import { frames, signal } from './indicator.mjs';
 import { activities, addressPattern, poolDetails, products, quoteSymbols, windows } from './providers.mjs';
 import { encode, openStore, parse, seconds } from './store.mjs';
@@ -225,6 +226,7 @@ function events(query) {
   const type = choice(query, 'type', [null, ...eventTypes], null);
   const frame = choice(query, 'timeframe', [null, ...Object.keys(frames)], null);
   const rows = db.prepare(`SELECT id,pool,type,frame,detected_at,payload FROM events WHERE id > ?
+    AND json_extract(payload,'$.alertUser') IS NULL
     AND (? IS NULL OR pool=?) AND (? IS NULL OR type=?) AND (? IS NULL OR frame=?) ORDER BY id LIMIT ?`)
     .all(after, pool, pool, type, type, frame, frame, limit + 1);
   const data = rows.slice(0, limit).map(row => ({
@@ -233,11 +235,15 @@ function events(query) {
   return { data, nextAfter: data.at(-1)?.id ?? after, hasMore: rows.length > limit };
 }
 
-function read(path, query, now, user, body) {
+function read(path, query, now, user, body, method) {
   db ??= openStore(config.dbPath, true);
   const profile = user ? cache('profile', user) : null;
   const cachedPortfolio = user ? cache('profile_pools', user) : null;
   const portfolio = profile?.wallet && profile.wallet === cachedPortfolio?.wallet ? cachedPortfolio : null;
+  if (path.startsWith('/lp-center/')) {
+    const storedChart = (address, params) => read('/pools/' + address + '/candles', params, seconds(), null, undefined, 'GET');
+    return centerReader(db, config, { cache, poolRow, trend, poolActivity, storedChart })(path, query, now, user, body, method, profile, portfolio);
+  }
   if (path === '/profile') {
     if (!user) throw bad('user_context');
     if (body !== undefined) return { profile: saveProfile(user, body, now) };
@@ -329,10 +335,10 @@ function read(path, query, now, user, body) {
     data, nextBefore: page.length > limit ? data[0].time : null };
 }
 
-parentPort.on('message', ({ id, path, search: params, user, body }) => {
+parentPort.on('message', async ({ id, path, search: params, user, body, method }) => {
   try {
     const now = seconds();
-    const result = read(path, new URLSearchParams(params), now, user, body);
+    const result = await read(path, new URLSearchParams(params), now, user, body, method);
     parentPort.postMessage({ id, body: { apiVersion: 'v1', asOf: now, ...result } });
   } catch (error) {
     parentPort.postMessage({ id, status: error.status ?? 503,
