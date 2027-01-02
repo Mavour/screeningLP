@@ -31,6 +31,12 @@ test('LP Center routes keep configuration and mode membership independent', asyn
     .filter(Boolean);
   const freshPool = fixtures(222, now, 3000000, 100);
   const supportedPool = fixtures(333, now, 2000000, 200);
+  const solUsdc = (n, product, params, dynamic) => normalizePool({
+    address: addr(n), name: 'SOL-USDC', token_x: { address: quoteSymbols.SOL }, token_y: { address: quoteSymbols.USDC },
+    pool_config: params, dynamic_fee_pct: dynamic, fees: { '24h': 3000 },
+  }, product, now);
+  const classic = solUsdc(511, 'dlmm', { bin_step: 10, base_fee_pct: 0.25 }, 0.05);
+  const pro = solUsdc(512, 'dlmm-pro', { tick_spacing: 64, base_fee_pct: 1 }, 0.02);
   const unknownCap = fixtures(444, now, null, 9999);
   const outside = fixtures(223, now, 6000000, 2);
   const shortTrend = fixtures(221, now, 600000, 0, addr(778));
@@ -39,6 +45,8 @@ test('LP Center routes keep configuration and mode membership independent', asyn
   const save = db.prepare('INSERT INTO cache VALUES (?,?,?,?)');
   save.run('center_catalog', 'dlmm-pro:high-volume', encode({ pools: [...rows, freshPool, unknownCap] }), now);
   save.run('center_catalog', 'dlmm-pro:early', encode({ pools: [freshPool] }), now);
+  save.run('center_catalog', 'dlmm:high-volume', encode({ pools: [classic] }), now);
+  save.run('center_catalog', 'dlmm-pro:low-cap', encode({ pools: [pro] }), now);
   for (const [window, pool] of [['5m', shortTrend], ['1h', longTrend]]) {
     save.run('center_catalog', 'dlmm-pro:trending:' + window, encode({ observedAt: now, pools: [{
       ...pool, rankingActivity: { window, observedAt: now, volumeUsd: 850, swapCount: 51, uniqueTraders: 20 },
@@ -100,6 +108,20 @@ test('LP Center routes keep configuration and mode membership independent', asyn
   assert.equal((await data(center + '/health')).healthy, true);
   const before = await data(dlmm + '/results?limit=1');
   assert.ok(before.considered > 50);
+  const solPools = await data(dlmm + '/results?mint=' + quoteSymbols.SOL);
+  assert.equal(solPools.total, 2);
+  for (const [pool, binStepBps, tickSpacing, baseFeePct, dynamicFeePct, totalFeePct] of [
+    [classic, 10, null, 0.25, 0.05, null], [pro, null, 64, 1, 0.02, 1.02],
+  ]) {
+    const detail = await data(dlmm + '/pools/' + pool.address);
+    for (const reply of [detail, solPools.data.find(row => row.pool.address === pool.address)]) {
+      const p = reply.pool;
+      assert.deepEqual([p.address, p.baseMint, p.quoteMint, p.product],
+        [pool.address, quoteSymbols.SOL, quoteSymbols.USDC, pool.product]);
+      assert.deepEqual([p.binStepBps, p.tickSpacing, p.baseFeePct, p.dynamicFeePct, p.totalFeePct],
+        [binStepBps, tickSpacing, baseFeePct, dynamicFeePct, totalFeePct]);
+    }
+  }
   await data(dlmm + '/config', 'PUT', { ranges: { marketCapUsd: { max: 3000000 } } });
   const page = await data(dlmm + '/results?limit=1');
   assert.ok(page.data[0].metrics.marketCapUsd <= 3000000);
@@ -200,24 +222,58 @@ test('Radar uses exact pool, active positions only, wallet union, stale and empt
   const now = seconds(), time = now * 1000;
   try {
     db.exec(`CREATE TABLE metadata(key,value); CREATE TABLE wallets(address,is_favorite,is_blacklisted);
-      CREATE TABLE positions(pool,position_pubkey,wallet,opened_at,in_range,current_sol,last_checked_at,status);
+      CREATE TABLE positions(pool,position_pubkey,wallet,status,strategy_label,strategy_source);
+      CREATE TABLE public_pool_refresh(pool,wallet,observed_at);
       CREATE TABLE whale_deposits(pool,wallet);`);
     db.prepare('INSERT INTO metadata VALUES (?,?)').run('public_snapshot_at', String(time));
     db.prepare('INSERT INTO wallets VALUES (?,1,0)').run(addr(111));
     db.prepare('INSERT INTO wallets VALUES (?,1,0)').run(addr(444));
-    for (const [pool, pos, wallet, status, at] of [[222, 888, 111, 'open', time], [222, 889, 111, 'open', time],
-      [222, 8891, 444, 'closed', time], [333, 999, 444, 'open', time - 901000]]) {
-      db.prepare('INSERT INTO positions VALUES (?,?,?,?,?,?,?,?)').run(addr(pool), addr(pos), addr(wallet), at, 1, 4, at, status);
+    for (const [pool, pos, wallet, status, label, source] of [[222, 888, 111, 'open', 'BIDASK', 'instruction'],
+      [222, 889, 111, 'open', 'CURVE', 'distribution'], [222, 8891, 111, 'closed'],
+      [222, 8892, 111, 'open'], [222, 8893, 444, 'open'], [222, 8894, 444, 'open'],
+      [333, 999, 444, 'open'], [555, 5551, 444, 'open'], [556, 5561, 444, 'open']]) {
+      db.prepare('INSERT INTO positions VALUES (?,?,?,?,?,?)')
+        .run(addr(pool), addr(pos), addr(wallet), status, label ?? null, source ?? null);
     }
     db.prepare('INSERT INTO whale_deposits VALUES (?,?)').run(addr(222), addr(111));
+    const sample = (pool, wallet, observedAt, positions) => {
+      db.prepare('INSERT INTO public_pool_refresh VALUES (?,?,?)').run(addr(pool), addr(wallet), observedAt);
+      db.prepare('INSERT INTO metadata VALUES (?,?)').run('public_pool_positions:' + addr(wallet) + ':' + addr(pool), encode({
+        observedAt, tokenX: quoteSymbols.USDC, tokenY: quoteSymbols.SOL, positions,
+      }));
+    };
+    const liquid = { hasLiquidity: true, inRange: 0, lowerPrice: 0.01, upperPrice: 0.02,
+      activePrice: 0.025, openedAt: time - 86400000 };
+    sample(222, 111, time, [{ ...liquid, address: addr(888), valueUsd: 120, valueSol: 2 },
+      { ...liquid, address: addr(889), valueSol: 0 }, { ...liquid, address: addr(8891) },
+      { address: addr(8892), hasLiquidity: false, valueSol: 12 }]);
+    sample(222, 444, time - 901000, [{ ...liquid, address: addr(8893) }]);
+    sample(333, 444, time - 901000, [{ ...liquid, address: addr(999) }]);
+    sample(555, 444, time, []);
+    sample(556, 444, time, [{ address: addr(5561), hasLiquidity: null, valueSol: 12 }]);
     const snapshot = radarSnapshot(file, now);
     const active = whalesAt(snapshot, addr(222), now);
     assert.equal(active.total, 1);
     assert.equal(active.observed, 1);
     assert.equal(active.favourite, 1);
     assert.equal(active.positions.length, 2);
+    assert.equal(active.pendingWallets, 1);
+    assert.equal(active.wallets.length, 1);
+    assert.equal(active.wallets[0].positions.length, 2);
+    assert.equal(active.positions[0].inRange, false);
+    assert.deepEqual(active.positions[0].strategy, { label: 'BIDASK', status: 'verified', source: 'instruction' });
+    assert.equal(active.positions[1].strategy.status, 'estimated');
+    assert.equal(active.positions[1].currentValueSol, null);
+    assert.equal(active.positions[1].currentValueUsd, null);
+    assert.deepEqual([active.positions[0].range.lowerPrice, active.positions[0].range.upperPrice,
+      active.positions[0].range.activePrice], [50, 100, 40]);
     assert.equal(whalesAt(snapshot, addr(333), now).status, 'stale');
+    assert.equal(whalesAt(snapshot, addr(333), now).total, null);
+    assert.deepEqual(whalesAt(snapshot, addr(333), now).positions, []);
     assert.equal(whalesAt(snapshot, addr(555), now).status, 'empty');
+    assert.equal(whalesAt(snapshot, addr(556), now).status, 'stale');
+    assert.equal(whalesAt(snapshot, addr(556), now).total, null);
+    assert.equal(whalesAt(snapshot, addr(777), now).status, 'unknown');
     assert.equal(radarSnapshot(join(dir, 'missing.sqlite'), now).status, 'unknown');
     assert.equal(radarSnapshot(join(dir, 'missing.sqlite'), now).reason, 'database_unavailable');
   } finally {

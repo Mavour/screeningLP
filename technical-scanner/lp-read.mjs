@@ -149,6 +149,22 @@ function createReader(db, config, { cache, poolRow, trend, poolActivity, storedC
     const discovery = cache('discovery', metadata.address);
     const index = fresh(discovery?.observedAt, now, 900) ? discovery : null;
     const pool = poolDetails(metadata, token, index);
+    const cached = metadata.productMetrics !== true || !fresh(metadata.observedAt, now, 900)
+      ? parse(poolRow(metadata.address)?.metadata) : null;
+    const samePool = cached?.address === metadata.address && cached.product === metadata.product &&
+      cached.baseMint === metadata.baseMint && cached.quoteMint === metadata.quoteMint;
+    const feeMetadata = samePool && cached.productMetrics === true &&
+      (metadata.productMetrics !== true || cached.observedAt > metadata.observedAt) ? cached : metadata;
+    const freshFee = fresh(feeMetadata.observedAt, now, 900);
+    pool.binStepBps = pool.product === 'dlmm' ? feeMetadata.binStepBps ?? null : null;
+    pool.tickSpacing = pool.product === 'dlmm-pro' ? feeMetadata.tickSpacing ?? null : null;
+    pool.baseFeePct = freshFee ? feeMetadata.baseFeePct ?? null : null;
+    pool.dynamicFeePct = freshFee && feeMetadata.productMetrics === true ? feeMetadata.dynamicFeePct ?? null : null;
+    pool.totalFeePct = pool.product === 'dlmm-pro' && Number.isFinite(pool.baseFeePct) && Number.isFinite(pool.dynamicFeePct)
+      ? pool.baseFeePct + pool.dynamicFeePct : null;
+    pool.feeRates = { observedAt: freshFee ? feeMetadata.observedAt : null,
+      source: !freshFee ? null : feeMetadata.productMetrics ? 'meteora_product_pools' : 'meteora_pool_discovery',
+      dynamicBasis: pool.dynamicFeePct === null ? null : pool.product === 'dlmm-pro' ? 'variable_at_last_swap' : 'provider_reported' };
     const programRow = record.get('center_program', metadata.address);
     const program = fresh(programRow?.updated_at, now, 3600) ? parse(programRow.payload) : null;
     pool.supportsLimitOrders = program ? (program.product === pool.product ? program.supportsLimitOrders : null)
@@ -174,11 +190,7 @@ function createReader(db, config, { cache, poolRow, trend, poolActivity, storedC
       poolFeesUsd: fees.pool.usd.status === 'ok' ? fees.pool.usd.value : null, poolFeesSol: fees.pool.sol.value,
       tokenTotalFeesSol: fees.token.value,
       feeTvl24hPct: poolFresh ? pool.feeTvl24hPct : null, binStepBps: pool.binStepBps, tickSpacing: pool.tickSpacing,
-      baseFeePct: poolFresh ? pool.baseFeePct : null,
-      dynamicFeePct: poolFresh ? pool.dynamicFeePct : null,
-      totalFeePct: poolFresh && pool.product === 'dlmm-pro' &&
-        Number.isFinite(pool.baseFeePct) && Number.isFinite(pool.dynamicFeePct)
-        ? pool.baseFeePct + pool.dynamicFeePct : null,
+      baseFeePct: pool.baseFeePct, dynamicFeePct: pool.dynamicFeePct, totalFeePct: pool.totalFeePct,
       launchpad: pool.launchpad ?? null,
       mintAuthorityDisabled: pool.security.mintAuthorityDisabled,
       freezeAuthorityDisabled: pool.security.freezeAuthorityDisabled,
@@ -252,7 +264,7 @@ function createReader(db, config, { cache, poolRow, trend, poolActivity, storedC
     const addresses = [...(whaleOnly ? radar.pools : watchOnly ? monitored : universe).keys()];
     const records = [];
     for (const address of addresses) {
-      const whales = whalesAt(radar, address, now);
+      const whales = whalesAt(radar, address, now, whaleOnly || watchOnly);
       if (whaleOnly && !whales.total) continue;
       const row = mode === 'limit-order' || watchOnly ? poolRow(address) : null;
       const metadata = universe.get(address) ?? parse(row?.metadata) ??
@@ -286,8 +298,7 @@ function createReader(db, config, { cache, poolRow, trend, poolActivity, storedC
         records.push({ ...item, scanner, lastEvent, whales, ...membership,
           matches: matches && (watchOnly || !outsideCatalog), outsideCatalog, excludedBy, reasons: [] });
       } else if (!excludedBy.length) {
-        const { positions: _rows, ...summary } = whales;
-        records.push({ ...item, scanner, lastEvent, whales: summary, reasons: [],
+        records.push({ ...item, scanner, lastEvent, whales, reasons: [],
           ...membership });
       }
     }
@@ -327,7 +338,7 @@ function createReader(db, config, { cache, poolRow, trend, poolActivity, storedC
         const row = poolRow(event.pool);
         if (!row) continue;
         const item = describe(parse(row.metadata), now, screen.feePeriod);
-        if (screenReasons(item.pool, item.metrics, scanner, whalesAt(radar, event.pool, now), screen, event).length) continue;
+        if (screenReasons(item.pool, item.metrics, scanner, whalesAt(radar, event.pool, now, false), screen, event).length) continue;
       }
       const { alertUser, alertNearPct, ...safe } = scanner;
       data.push({ ...safe, id: event.id, poolAddress: event.pool, type: event.type,

@@ -26,7 +26,7 @@ import { http, ProviderError } from '../src/clients/http.js';
 import { normalizePool } from '../src/clients/providers.js';
 import { publicTelegramDelivery, publicTelegramMessage } from '../src/notify/public-telegram.js';
 import { classifyOpeningMarket, openingMarketLookup } from '../src/opening-market.js';
-import { refreshPublicMarket } from '../src/public-snapshot.js';
+import { publicStreamProviders, refreshPublicMarket } from '../src/public-snapshot.js';
 
 const cleanups = [];
 afterEach(async () => {
@@ -223,6 +223,36 @@ describe('strategies', () => {
 });
 
 describe('realtime', () => {
+  it('reads current token balances independently of SOL valuation for an exact pool', async () => {
+    const position = (address, x, y) => ({ positionAddress: address, isClosed: false, isOutOfRange: true,
+      poolAddress: mockPool, userAddress: mockWallet, poolActivePrice: '40',
+      unrealizedPnl: { balanceTokenX: { amount: x }, balanceTokenY: { amount: y } } });
+    const fetch = vi.fn(async value => {
+      const url = new URL(value);
+      if (url.pathname === '/pools/' + mockPool) return Response.json({
+        address: mockPool, token_x: { address: SOL }, token_y: { address: USDC },
+      });
+      expect(url.pathname).toBe('/positions/' + mockPool + '/pnl');
+      expect(url.searchParams.get('user')).toBe(mockWallet);
+      expect(url.searchParams.get('status')).toBe('open');
+      return Response.json({ hasNext: false, positions: [
+        position(mockPosition, '2', '0'), position(USDC, '0', '0'), position(SOL, null, '0'),
+      ] });
+    });
+    vi.stubGlobal('fetch', fetch);
+    try {
+      const state = await publicStreamProviders().openPoolPositions(mockWallet, mockPool, Date.now());
+      expect(state.positions.get(mockPosition)).toMatchObject({
+        hasLiquidity: true, activePrice: 40, position: { current_sol: null, in_range: 0 },
+      });
+      expect(state.positions.get(USDC).hasLiquidity).toBe(false);
+      expect(state.positions.get(SOL).hasLiquidity).toBeNull();
+      expect(fetch).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('automatically discovers a new public whale after index catch-up and preserves the newer observation', async () => {
     const ctx = fixture();
     setMeta(ctx.db, 'public_snapshot_at', ctx.now - 1000);
@@ -235,7 +265,7 @@ describe('realtime', () => {
       status: 'open', last_checked_at: at, deposit_usd: deposit, current_sol: 12 });
     let indexedAt = eventTime - 1000;
     ctx.providers.openPoolPositions = async (_wallet, _pool, at) => ({
-      positions: new Map([[mockPosition, { position: positionAt(at, 2500), indexedAt }]]),
+      positions: new Map([[mockPosition, { position: positionAt(at, 2500), indexedAt, hasLiquidity: true }]]),
       pool: { address: mockPool, tokenX: SOL, tokenY: mockPosition },
     });
     ctx.providers.openingMarkets = async pools => new Map(pools.map(pool => [pool.address,
@@ -244,6 +274,8 @@ describe('realtime', () => {
       poolAddress: mockPool, userAddress: mockWallet, ixIndex: 1, totalUsd: '2500' }];
     await processPublicInbox(ctx);
     expect(publicActivity(ctx.db)).toEqual([expect.objectContaining({ openingDepositUsd: 2500, depositUsd: null })]);
+    const sampleKey = 'public_pool_positions:' + mockWallet + ':' + mockPool;
+    expect(JSON.parse(getMeta(ctx.db, sampleKey)).positions).toBeNull();
     expect(ctx.db.prepare('SELECT attempts FROM event_inbox').get().attempts).toBe(1);
     indexedAt = eventTime;
     ctx.db.exec('UPDATE event_inbox SET available_at=0');
@@ -251,6 +283,9 @@ describe('realtime', () => {
     expect(publicActivity(ctx.db)).toEqual([expect.objectContaining({ wallet: mockWallet, depositUsd: 2500,
       alertMarket: expect.objectContaining({ tier: 'DEGEN', mint: mockPosition }),
       openingBins: { lower: -6, upper: 1, active: null }, transfers: [expect.objectContaining({ mint: SOL })] })]);
+    expect(JSON.parse(getMeta(ctx.db, sampleKey)).positions).toEqual([
+      expect.objectContaining({ address: mockPosition, hasLiquidity: true, valueSol: 12 }),
+    ]);
     savePublicPosition(ctx.db, positionAt(ctx.now - 1000, 100));
     expect(whalePools(ctx.db)).toEqual([expect.objectContaining({ address: mockPool, depositUsd: 2500 })]);
     setMeta(ctx.db, 'public_snapshot_at', Date.now() + 60000);

@@ -69,6 +69,25 @@ export async function pollPublicPools(ctx, pools) {
   return pools.length - failed;
 }
 
+function savePoolPositionSample(db, wallet, pool, state, observedAt, current) {
+  if (current) db.prepare(`INSERT INTO public_pool_refresh VALUES (?,?,?) ON CONFLICT(wallet,pool)
+    DO UPDATE SET observed_at=excluded.observed_at`).run(wallet, pool, observedAt);
+  const key = 'public_pool_positions:' + wallet + ':' + pool;
+  const prior = JSON.parse(getMeta(db, key) ?? 'null');
+  if ((prior?.observedAt ?? 0) > observedAt) return;
+  const changed = current ? new Map(db.prepare(`SELECT position,max(happened_at) AS at FROM public_activity_events
+    WHERE happened_at>=? AND json_extract(detail,'$.pool')=? AND json_extract(detail,'$.wallet')=?
+    GROUP BY position`).all(observedAt - 15 * 60000, pool, wallet).map(row => [row.position, row.at])) : null;
+  setMeta(db, key, JSON.stringify({
+    observedAt, tokenX: state.pool?.tokenX, tokenY: state.pool?.tokenY,
+    positions: current ? [...state.positions.values()].map(({ position: p, indexedAt, hasLiquidity, activePrice, currentValueUsd }) => ({
+      address: p.position_pubkey, openedAt: p.opened_at, lowerPrice: p.min_price, upperPrice: p.max_price,
+      activePrice, inRange: p.in_range, valueSol: p.current_sol, valueUsd: currentValueUsd,
+      hasLiquidity: (changed.get(p.position_pubkey) ?? 0) > (indexedAt ?? 0) ? null : hasLiquidity ?? null,
+    })) : null,
+  }));
+}
+
 export async function refreshPublicWallets({ db, providers, logger, signal }, now = Date.now()) {
   const targets = db.prepare(`SELECT candidates.wallet,candidates.pool FROM (
     SELECT wallet,pool FROM whale_deposits
@@ -83,8 +102,7 @@ export async function refreshPublicWallets({ db, providers, logger, signal }, no
     db.transaction(() => {
       const previous = db.prepare('SELECT observed_at FROM public_pool_refresh WHERE wallet=? AND pool=?').get(wallet, pool);
       if ((previous?.observed_at ?? 0) > now) return;
-      db.prepare(`INSERT INTO public_pool_refresh VALUES (?,?,?) ON CONFLICT(wallet,pool)
-        DO UPDATE SET observed_at=excluded.observed_at`).run(wallet, pool, now);
+      savePoolPositionSample(db, wallet, pool, state, now, true);
       for (const { position } of state.positions.values()) savePublicPosition(db, position);
       refreshProfile(db, wallet, now);
     }).immediate();
@@ -146,8 +164,7 @@ function persist(ctx, group, state, openings, alertMarket, signature, at, observ
     }
     if (state.pool) snapshot(db, state.pool, observedAt);
     if ((previous?.observed_at ?? 0) > observedAt) return;
-    if (state.current) db.prepare(`INSERT INTO public_pool_refresh VALUES (?,?,?) ON CONFLICT(wallet,pool)
-      DO UPDATE SET observed_at=excluded.observed_at`).run(group.wallet, group.pool, observedAt);
+    savePoolPositionSample(db, group.wallet, group.pool, state, observedAt, state.current);
     const events = new Map(group.liquidity.map(event => [event.position, event]));
     for (const position of positions) {
       const event = events.get(position.position_pubkey);

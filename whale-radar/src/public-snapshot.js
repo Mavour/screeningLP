@@ -145,14 +145,20 @@ export function publicStreamProviders(signal, rpcRpm = 180) {
     },
     async openPoolPositions(wallet, address, now) {
       const info = await readIndex('/pools/' + address, {}, 120000);
+      if (info.address !== address) throw new Error('Meteora open positions pool mismatch');
       const pair = { poolAddress: address, binStep: info.pool_config?.bin_step, tokenX: info.token_x?.symbol,
         tokenY: info.token_y?.symbol, tokenXMint: info.token_x?.address, tokenYMint: info.token_y?.address };
       const rows = await indexedPages(readIndex, '/positions/' + address + '/pnl',
         { user: wallet, status: 'open', page_size: 100 }, 'positions', 'positionAddress');
       const positions = new Map(rows.map(row => {
-        if (row.isClosed !== false) throw new Error('Incomplete public open position');
+        if (row.isClosed !== false || (row.poolAddress != null && row.poolAddress !== address) ||
+            (row.userAddress != null && row.userAddress !== wallet)) throw new Error('Incomplete public open position');
+        const pnl = row.unrealizedPnl;
+        const amounts = [finite(pnl?.balanceTokenX?.amount), finite(pnl?.balanceTokenY?.amount)];
         return [row.positionAddress, { position: normalizePosition(row, pair, wallet, new Map(), now),
-          indexedAt: (row.updatedAt ?? row.createdAt ?? 0) * 1000 }];
+          indexedAt: (row.updatedAt ?? row.createdAt ?? 0) * 1000,
+          hasLiquidity: amounts.some(amount => amount > 0) ? true : amounts.every(amount => amount === 0) ? false : null,
+          activePrice: finite(row.poolActivePrice), currentValueUsd: finite(pnl?.balances) }];
       }));
       return { positions, pool: poolData(info, now) };
     },
